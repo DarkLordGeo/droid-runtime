@@ -121,7 +121,7 @@ private fun JobEditor(vm: AppViewModel, initial: AutoJob, onDismiss: () -> Unit)
             OutlinedTextField(j.content, { j = j.copy(content = it) }, label = { Text(if (j.type == JobType.Script) "Script" else "Playwright code") },
                 textStyle = Mono, minLines = 5, maxLines = 12)
             Text("Schedule", style = MaterialTheme.typography.labelMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(0 to "Manual", 15 to "15m", 60 to "1h", 360 to "6h", 1440 to "24h").forEach { (m, l) ->
                     FilterChip(j.intervalMin == m, { j = j.copy(intervalMin = m) }, label = { Text(l) })
                 }

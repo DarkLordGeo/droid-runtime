@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=11
+DRT_VERSION=14
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -182,7 +182,7 @@ verify() { # recipe-id
     postgresql) postgres --version ;;
     redis) redis-server --version ;;
     nginx) nginx -v 2>&1 ;;
-    playwright) node -e "console.log('playwright-core ' + require('$D/pw/node_modules/playwright-core/package.json').version)" ;;
+    playwright) node --require "$D/pw/android-shim.cjs" -e "console.log('playwright-core ' + require('$D/pw/node_modules/playwright-core/package.json').version)" ;;
     *) die "unknown recipe $1" ;;
   esac
 }
@@ -195,6 +195,7 @@ cd "$HOME/.drt/pw"
 [ -f package.json ] || npm init -y >/dev/null
 echo "[drt] step 2/2: npm install playwright-core (driver only, browsers are not downloaded)"
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --no-fund --no-audit playwright-core
+echo "Object.defineProperty(process, '"'"'platform'"'"', { value: '"'"'linux'"'"' });" > android-shim.cjs
 echo "[drt] success"' | job_start "$1"
 }
 
@@ -203,7 +204,8 @@ svc_pid() {
   case "$1" in
     postgresql) readpid "$P/var/lib/postgresql/postmaster.pid" ;;
     redis) readpid "$D/state/redis.pid" ;;
-    nginx) readpid "$P/var/run/nginx.pid" ;;
+    # Termux builds nginx with --pid-path=$PREFIX/tmp/nginx.pid; fall back to the master process.
+    nginx) local n; n=$(readpid "$P/tmp/nginx.pid"); [ -n "$n" ] || n=$(pgrep -o -x nginx 2>/dev/null); echo "$n" ;;
   esac
 }
 svc_log() {
@@ -227,7 +229,7 @@ svc() { # action id
           if [ ! -f "$data/PG_VERSION" ]; then echo "initialising database cluster"; mkdir -p "$data"; initdb -D "$data" || exit 1; fi
           pg_ctl -D "$data" -l "$D/logs/postgresql.log" -w start ;;
         redis) redis-server --daemonize yes --pidfile "$D/state/redis.pid" --logfile "$D/logs/redis.log" --dir "$D/state" ;;
-        nginx) mkdir -p "$P/var/log/nginx" "$P/var/run"; nginx ;;
+        nginx) mkdir -p "$P/var/log/nginx" "$P/tmp"; nginx ;;
       esac
       sleep 1; alive "$(svc_pid "$s")" || { echo "service did not stay up; see logs"; tail -n 20 "$(svc_log "$s")" 2>/dev/null; exit 1; }
       echo "started" ;;
@@ -259,8 +261,8 @@ svc_status() {
 # ---------------------------------------------------------------- browser
 x11_running() { pgrep -f 'com.termux.x11' >/dev/null 2>&1 || pgrep -x termux-x11 >/dev/null 2>&1; }
 
-browser_start() { # profile mode port exts(comma|-) url(-)
-  local prof=$1 mode=$2 port=$3 exts=$4 url=$5
+browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
+  local prof=$1 mode=$2 port=$3 exts=$4 url=$5 geom=${6:-}
   name_ok "$prof"; port_ok "$port"
   case "$mode" in headless|x11) ;; *) die "bad mode";; esac
   [ "$url" = "-" ] || url_ok "$url" || die "bad url"
@@ -270,7 +272,7 @@ browser_start() { # profile mode port exts(comma|-) url(-)
   local pid; pid=$(readpid "$D/state/browser-$prof.pid")
   alive "$pid" && die "profile '$prof' is already running (pid $pid)"
   curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && die "port $port is already in use"
-  local flags=(--user-data-dir="$dir/data" --no-first-run --no-default-browser-check --disable-dev-shm-usage
+  local flags=(--user-data-dir="$dir/data" --no-first-run --no-default-browser-check --disable-dev-shm-usage --hide-crash-restore-bubble
                --password-store=basic --remote-debugging-port="$port")
   if [ "$exts" != "-" ]; then
     local list="" e
@@ -292,7 +294,11 @@ browser_start() { # profile mode port exts(comma|-) url(-)
       sleep 2
     fi
     export DISPLAY=:0
-    flags+=(--start-maximized)
+    # No window manager runs inside Termux:X11, so size the window to the display explicitly.
+    if [ -n "$geom" ]; then
+      [[ "$geom" =~ ^([0-9]{3,4})x([0-9]{3,4})@([1-3](\.[0-9]{1,2})?)$ ]] || die "bad geometry"
+      flags+=(--window-position=0,0 --window-size="${BASH_REMATCH[1]},${BASH_REMATCH[2]}" --force-device-scale-factor="${BASH_REMATCH[3]}")
+    else flags+=(--start-maximized); fi
   fi
   [ "$url" = "-" ] || flags+=("$url")
   echo "[drt] $bin ${flags[*]}" >> "$log"
@@ -309,7 +315,12 @@ browser_start() { # profile mode port exts(comma|-) url(-)
   echo "cdp=pending"
 }
 
-browser_stop() { name_ok "$1"; local pid; pid=$(readpid "$D/state/browser-$1.pid"); kill_tree "$pid"; rm -f "$D/state/browser-$1.pid"; wake_release; echo "stopped"; }
+browser_stop() {
+  name_ok "$1"; local pid; pid=$(readpid "$D/state/browser-$1.pid")
+  # SIGTERM to the browser process alone lets Chromium flush the profile and exit cleanly;
+  # the whole process group is only killed if it does not exit in time.
+  if alive "$pid"; then kill -TERM "$pid" 2>/dev/null; for _ in $(seq 1 16); do alive "$pid" || break; sleep 0.5; done; fi
+  kill_tree "$pid"; rm -f "$D/state/browser-$1.pid"; wake_release; echo "stopped"; }
 
 # profile|name|state|pid|mode|port|rss_kb|size_kb|cdp
 browser_status() {
@@ -410,6 +421,9 @@ ext_remove() { name_ok "$1"; rm -rf "${D:?}/extensions/$1"; echo removed; }
 pw_run() { # jobid port  (user code on stdin)
   local id=$1 port=$2; name_ok "$id"; port_ok "$port"
   [ -f "$D/pw/node_modules/playwright-core/package.json" ] || die "Playwright is not installed"
+  # playwright-core refuses process.platform == "android" while building its browser registry,
+  # even though only connectOverCDP is used. Termux is Linux userland, so report linux.
+  echo "Object.defineProperty(process, 'platform', { value: 'linux' });" > "$D/pw/android-shim.cjs"
   local f="$D/jobs/$id.mjs"
   {
     echo "import { chromium } from '$D/pw/node_modules/playwright-core/index.mjs';"
@@ -424,7 +438,7 @@ pw_run() { # jobid port  (user code on stdin)
     echo "finally { await page.close().catch(() => {}); }"
     echo "process.exit(code);"
   } > "$f"
-  echo 'exec node "$1"' | job_start "$id" "$f"
+  echo 'exec node --require "$HOME/.drt/pw/android-shim.cjs" "$1"' | job_start "$id" "$f"
 }
 
 # ---------------------------------------------------------------- dispatch

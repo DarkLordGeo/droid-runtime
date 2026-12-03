@@ -1,0 +1,94 @@
+# DroidRuntime
+
+A native Android app (Kotlin, Jetpack Compose, Material 3) for installing, configuring, launching and managing Linux software in Termux without typing terminal commands. It's built around a browser manager for Termux's native Chromium, with persistent profiles, extensions, Playwright automation and service management.
+
+## How it works
+
+```
+DroidRuntime UI ──► AppViewModel ──► TermuxBridge (interface)
+                                        │  RunCommandBridge: RUN_COMMAND intent + PendingIntent result
+                                        ▼
+                              Termux RunCommandService
+                                        │  argv only, no shell string interpolation
+                                        ▼
+                         ~/.drt/bin/drt   (app/src/main/assets/drt.sh)
+                         predefined operations, every argument validated
+```
+
+- **TermuxBridge** (`termux/TermuxBridge.kt`) is the only component that knows about intents. It sends `com.termux.RUN_COMMAND` with `RUN_COMMAND_PATH`, `ARGUMENTS`, `STDIN` and a mutable `PendingIntent`, then collects `stdout`, `stderr`, `exitCode` and Termux's `err`/`errmsg`. It has timeouts and readable error messages.
+- **Helper script `drt`** is bundled in the APK and deployed into Termux over stdin. It's redeployed automatically when its `DRT_VERSION` changes. The app can only run the operations defined in this script. Names, ports, URLs and package names are regex-validated inside it. The one exception is Automation, where scripts you write yourself run exactly as shown in the editor.
+- **Install engine** (`engine/Recipes.kt`): declarative recipes (id, name, archs, dependencies, repos, packages, verify/start/stop/status/uninstall). Installs run as detached jobs with log files, poll-based progress and exit codes. Each install runs `apt update`, `full-upgrade`, enables repos, installs, then `dpkg --configure -a` and verifies. All of these are idempotent, so re-running "Install" also repairs an interrupted install.
+- **Long-running work** (installs, browsers, daemons) holds `termux-wake-lock`. Without it, TermuxService stops itself when it has no sessions, tasks or wake lock, and Android then kills its child processes. The lock is released once nothing is running.
+- **State**: DataStore (profiles, jobs, run history). Runtime state is always read live from Termux, never cached as "success".
+
+## Install
+
+1. Install **Termux from GitHub or F-Droid** (≥ 0.109). The Google Play build has no RUN_COMMAND support, and the app detects and explains this. Optional: **Termux:X11** for visible Chromium windows, **Termux:Boot** for start-on-boot.
+2. Build or copy the APK and install it:
+   ```bash
+   ./gradlew assembleDebug
+   ```
+   ```bash
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+3. Open DroidRuntime. The setup wizard checks each step live:
+   - open Termux once so it installs its bootstrap
+   - grant **Run commands in Termux environment**
+   - in Termux, run the shown command to set `allow-external-apps=true` (there's a copy button)
+   - **Test connection**: deploys the helper
+   - **Install base tools** (jq, unzip, procps, curl)
+4. Browsers → Chromium → **Install** (about 900 MB). Then **New profile** → **Start**.
+
+## Tested on hardware
+
+Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:X11 nightly. Every item below was done through the app UI on the phone and checked independently.
+
+| Area | Result |
+|---|---|
+| Detects Play-build Termux (no `RunCommandService`) and GitHub build | ✅ |
+| Runtime permission prompt and wizard; detects missing `allow-external-apps` from Termux's error | ✅ |
+| Helper deploy and auto-upgrade through RUN_COMMAND stdin | ✅ |
+| Chromium 158.0.8127.107 install with live step progress and log; recovery from a broken partial upgrade | ✅ |
+| Persistent profile (`~/.drt/profiles/<name>/data`), start/stop, crash detection, RSS and storage, logs | ✅ |
+| Headless mode: DevTools on 127.0.0.1:9222, page loaded (checked over `adb forward`) | ✅ |
+| Visible mode via Termux:X11, sized to the display, readable scale | ✅ |
+| Extension upload (SAF picker → chunked stdin), manifest/i18n parsing, per-profile enable | ✅ |
+| Custom MV3 extension content script runs (`[DRT-EXT-OK]` title marker) | ✅ |
+| **uBlock Origin Lite 2026.1127.1828** (from GitHub releases): ad and analytics scripts redirected to uBOL's neutered surrogates | ✅ |
+| Node.js, Python, PostgreSQL 18.7, Redis 8.12, Nginx install, start/stop, status and logs (psql query, `PONG`, HTTP 200) | ✅ |
+| Playwright (playwright-core 1.65.2) job over CDP, output and history in app | ✅ |
+| Dashboard: Android memory/storage, Termux CPU (1 s sampled), Termux process list | ✅ |
+| Scheduled jobs (WorkManager) | ⚠️ implemented, not observed firing (15 min minimum) |
+
+## Known limitations
+
+- **Google Play Termux is not supported.** It removed RUN_COMMAND. Switching to the GitHub/F-Droid build requires uninstalling, which deletes Termux data.
+- **CPU usage covers Termux processes only.** Android 8+ blocks `/proc/stat` for apps, so there's no device-wide CPU figure, and the dashboard says so.
+- **Playwright:** only `playwright-core` with `connectOverCDP` to Termux Chromium. Playwright's own browser downloads don't run on Android/bionic. A preload shim reports `process.platform` as `linux` because playwright-core rejects `android` while building its registry.
+- **Extensions** are loaded unpacked with `--load-extension`. Changes apply after a profile restart. MV2 extensions don't load in Chromium 158. Extensions installed from the Web Store inside a visible profile are listed but can't be toggled by the app.
+- **Visible mode** has no window manager; the window is sized to the display. Termux:X11 must be opened (the app does this).
+- **Background execution isn't guaranteed.** Doze, OEM battery managers and Android 12+'s phantom-process killer can stop Termux. Recommended: set Termux battery to Unrestricted. If processes die, run `adb shell device_config put activity_manager max_phantom_processes 2147483647`. Schedules use WorkManager (at least 15 min, may be deferred).
+- Chromium runs with Termux's packaging (no Chromium sandbox inside Android's app sandbox).
+- Results of a RUN_COMMAND call are lost if the app process dies mid-call. Detached jobs keep running, and the app re-attaches to running installs on start.
+
+## Development report
+
+- Termux's Play build on the test device had no `RunCommandService`. It was replaced with the GitHub build (with the owner's consent). The app detects this case and explains it.
+- First Chromium install failed: `ffmpeg` couldn't link against an older `libc++`, a partial upgrade on Termux's rolling release. Fix: the engine always runs `full-upgrade` and `dpkg --configure -a`, so "Install" also works as repair.
+- `info` took 21 s because `/proc` lists every PID on the device and the script forked `awk` for each one. Rewriting it with bash builtins brought it to 1.6 s.
+- Bionic's regex engine rejects `{0,2000}` bounds, so URL validation was split into a length check plus a pattern.
+- Termux builds nginx with `--pid-path=$PREFIX/tmp/nginx.pid`. Status detection now uses that path with a `pgrep` fallback.
+- Compose: the recipe cards didn't recompose after installs because `isInstalled()` read `StateFlow.value` outside the composition. It now reads the collected state.
+
+## Layout
+
+```
+app/src/main/assets/drt.sh            helper script (all Termux-side logic)
+app/src/main/java/dev/droidruntime/
+  termux/   TermuxConstants, TermuxBridge (+RunCommandBridge), TermuxDetector
+  engine/   Recipes (declarative), Jobs (job polling, AutomationRunner)
+  data/     Store (DataStore: profiles, jobs, history)
+  work/     JobWorker (WorkManager schedules)
+  ui/       Theme, Components, screens/{Setup,Dashboard,Browsers,Extensions,Services,Automation,Settings}
+  AppViewModel.kt, MainActivity.kt
+```

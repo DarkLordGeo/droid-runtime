@@ -182,7 +182,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     fun verify(recipe: Recipe) = action("verify-${recipe.id}") {
         val r = opList(recipe.verify)
-        verified.update { it + (recipe.id to if (r.ok) r.stdout.trim() else "verification failed: ${r.message}") }
+        verified.update { it + (recipe.id to if (r.ok) r.stdout.trim().lines().first().take(60) else "verification failed: ${r.message}") }
         if (!r.ok) toast.tryEmit("${recipe.name}: ${r.message}")
     }
 
@@ -308,7 +308,8 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         val mode = if (p.visible) "x11" else "headless"
         if (p.visible && !termux.value.x11AppInstalled) { toast.tryEmit("Install the Termux:X11 app for visible mode"); return@action }
         val r = bridge.op("browser-start", p.name, mode, p.port.toString(),
-            p.extensions.joinToString(",").ifEmpty { "-" }, (url ?: p.startUrl).ifBlank { "-" }, timeoutMs = 60_000)
+            p.extensions.joinToString(",").ifEmpty { "-" }, (url ?: p.startUrl).ifBlank { "-" },
+            *(if (p.visible) arrayOf(x11Geometry()) else emptyArray()), timeoutMs = 60_000)
         if (!r.ok) {
             logView.value = LogView("Start failed: ${p.name}", "${explain(r)}\n\n${r.stdout}\n${r.stderr}".trim())
         } else {
@@ -329,6 +330,16 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (!running) { startProfile(p, url).join(); return@action }
         val r = bridge.op("browser-open", p.name, url)
         if (!r.ok) toast.tryEmit(r.message) else if (p.visible) openX11()
+    }
+
+    /** Termux:X11 runs at the native display resolution; leave room for its extra-keys bar. */
+    private fun x11Geometry(): String {
+        val dm = ctx.resources.displayMetrics
+        val scale = (Math.round(dm.density * 0.7f * 4) / 4f).coerceIn(1f, 3f)
+        // --window-size is in device-independent pixels, so divide the physical size by the scale.
+        val w = (dm.widthPixels / scale).toInt().coerceIn(320, 9999)
+        val h = ((dm.heightPixels - 110 * dm.density) / scale).toInt().coerceIn(320, 9999)
+        return "${w}x${h}@${"%.2f".format(java.util.Locale.US, scale)}"
     }
 
     fun showBrowserLog(name: String) = showLog("Chromium log · $name") { bridge.op("browser-log", name) }
