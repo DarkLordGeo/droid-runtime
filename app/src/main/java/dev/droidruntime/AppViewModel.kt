@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.util.Base64
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.droidruntime.data.AutoJob
@@ -73,6 +74,8 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val services = MutableStateFlow<List<ServiceRuntime>>(emptyList())
     val extensions = MutableStateFlow<List<Extension>?>(null)
     val profileExtensions = MutableStateFlow<Map<String, List<ProfileExtension>>>(emptyMap())
+    /** Extension dir -> its own icon from the manifest; null when it has none. */
+    val extensionIcons = MutableStateFlow<Map<String, androidx.compose.ui.graphics.ImageBitmap?>>(emptyMap())
     val logView = MutableStateFlow<LogView?>(null)
     val problem = MutableStateFlow<Problem?>(null)
     val toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -341,7 +344,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
             store.updateProfiles { l -> l.map { if (it.name == p.name) it.copy(lastStartedAt = System.currentTimeMillis()) else it } }
             if (r.stdout.contains("cdp=ok")) toast.tryEmit("\"${p.name}\" is running")
             else toast.tryEmit("\"${p.name}\" started; still waiting for it to respond")
-            if (p.visible) openX11()
+            if (p.visible) { openX11(); applyX11Prefs() }
         }
         refreshRuntime()
     }
@@ -383,6 +386,16 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     fun showBrowserLog(name: String) = showLog("Chromium log · $name") { bridge.op("browser-log", name) }
 
+    /**
+     * Puts Termux:X11 into direct-touch mode with a browser control bar. Its preference tool only
+     * works while the Termux:X11 activity is alive, so this runs right after opening it.
+     */
+    private fun applyX11Prefs() = viewModelScope.launch {
+        kotlinx.coroutines.delay(1500)
+        val r = bridge.op("x11-prefs", timeoutMs = 40_000)
+        if (!r.ok) toast.tryEmit("Couldn't set up touch input in Termux:X11: ${r.message}")
+    }
+
     fun openX11() {
         val i = Intent().setClassName(TermuxConstants.TERMUX_X11_PACKAGE, "com.termux.x11.MainActivity")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -397,6 +410,14 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (r.ok) extensions.value = r.stdout.lines().filter { it.startsWith("ext|") }.map {
             val f = it.split('|'); Extension(f[1], f[2], f[3], f[4], f.getOrElse(5) { "" })
         } else toast.tryEmit(r.message)
+        extensions.value?.filter { it.dir !in extensionIcons.value }?.forEach { e ->
+            val ir = bridge.op("ext-icon", e.dir)
+            val bmp = if (ir.ok) runCatching {
+                val bytes = Base64.decode(ir.stdout.trim(), Base64.DEFAULT)
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull() else null
+            extensionIcons.update { it + (e.dir to bmp) }
+        }
         val map = mutableMapOf<String, List<ProfileExtension>>()
         for (p in profiles.value) {
             val pr = bridge.op("ext-profile", p.name)
@@ -434,6 +455,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     fun removeExtension(dir: String) = action("ext-$dir") {
         val r = bridge.op("ext-remove", dir)
+        extensionIcons.update { it - dir }
         if (!r.ok) toast.tryEmit(r.message)
         store.updateProfiles { l -> l.map { it.copy(extensions = it.extensions - dir) } }
         refreshExtensions()

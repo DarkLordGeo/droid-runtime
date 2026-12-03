@@ -107,11 +107,11 @@ fun HomeScreen(vm: AppViewModel, nav: Nav) {
                 Text("Nothing is running right now.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             activeTasks.forEach { InfoRow(Icons.Outlined.Downloading, it.title, it.detail.ifBlank { "Working…" }) { StatusPill(Label("In progress", Tone.Info), pulse = true) } }
             runningProfiles.forEach { p ->
-                InfoRow(Icons.Outlined.Language, "Browser · ${p.name}", profileModeText(p.visible)) {
+                InfoRow(null, "Browser · ${p.name}", profileModeText(p.visible), logo = "chromium") {
                     if (p.visible) TextButton({ vm.openX11() }) { Text("Show") } else StatusPill(Label("Running", Tone.Good))
                 }
             }
-            runningServices.forEach { s -> InfoRow(Icons.Outlined.Dns, serviceName(s.id), serviceAddress(s.id)) { StatusPill(Label("Running", Tone.Good)) } }
+            runningServices.forEach { s -> InfoRow(null, serviceName(s.id), serviceAddress(s.id), logo = s.id) { StatusPill(Label("Running", Tone.Good)) } }
             jobsNow.forEach { j -> InfoRow(Icons.Outlined.Schedule, j.name, "Automation job") { StatusPill(Label("Running", Tone.Info), pulse = true) } }
         }
 
@@ -142,7 +142,7 @@ fun HomeScreen(vm: AppViewModel, nav: Nav) {
 
         SectionHeader("Overview")
         AppCard {
-            InfoRow(Icons.Outlined.Language, "Browser", if (chromiumInstalled) "Chromium ${chromiumVersion.substringAfter("Chromium ").substringBefore(' ')} · ${profiles.size} profile${if (profiles.size == 1) "" else "s"}" else "Not installed",
+            InfoRow(Icons.Outlined.Language, "Browser", logo = "chromium", subtitle = if (chromiumInstalled) "Chromium ${chromiumVersion.substringAfter("Chromium ").substringBefore(' ')} · ${profiles.size} profile${if (profiles.size == 1) "" else "s"}" else "Not installed",
                 onClick = { nav.tab(Tab.Browsers) })
             val scheduled = jobs.filter { it.enabled && it.intervalMin > 0 }
             val next = scheduled.mapNotNull { nextRuns[it.id] }.filter { it > 0 }.minOrNull()

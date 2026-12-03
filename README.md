@@ -36,6 +36,15 @@ Five sections, built around tasks:
 
 Every action gives feedback: progress with the current step while it runs, a snackbar with the verified result, and on failure a plain explanation with the raw output under "Technical details". Destructive actions ask for confirmation. Dark by default; follows the system light theme.
 
+## Browser window and touch input
+
+Window-mode profiles render through **Termux:X11** (a native X server app). DroidRuntime sets it up so the browser behaves like a phone browser:
+
+- **Direct touch.** Termux:X11 defaults to *trackpad emulation*: a finger drag moves a relative mouse cursor and a tap clicks wherever that cursor currently is, not where you touched. That made Chromium effectively unusable by finger. DroidRuntime switches it to *Direct touch* (`touchMode=3`), so Chromium receives real XInput2 touch events: taps land under the finger, one-finger scrolling, pinch zoom, and touch text selection.
+- **Openbox as a layout manager.** With no window manager, Chromium's window had a fixed size and didn't follow the screen when the keyboard opened or the phone rotated. DroidRuntime runs Openbox with a config that maximizes every window, draws no decorations and has **no key or mouse bindings**, so it never intercepts input. Chromium uses the system frame, so no desktop minimize/maximize/close buttons appear.
+- **Control bar.** Termux:X11's extra-keys row becomes `◀ ▶ ⟳ URL +Tab ⇥ ⌨ Exit` (Alt+Left, Alt+Right, F5, Ctrl+L, Ctrl+T, Tab, keyboard toggle, close the window). It's part of Termux:X11's own input layer, not an overlay. **Exit** returns to DroidRuntime and leaves Chromium running; **Show** brings it back. Android Back toggles the keyboard (Termux:X11's default).
+- The settings go through `termux-x11-preference`'s stdin form, because on Android 14+ its `key:value` form cuts values at the first `:`.
+
 ## Install
 
 1. Install **Termux from GitHub or F-Droid** (≥ 0.109). The Google Play build has no RUN_COMMAND support, and the app detects and explains this. Optional: **Termux:X11** for visible Chromium windows, **Termux:Boot** for start-on-boot.
@@ -68,7 +77,7 @@ bash scripts/test-drt.sh         # helper suite: validation/injection, jobs, pro
 `bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
 `ContractTest` fails the build if Kotlin calls a helper operation that `drt.sh` doesn't define.
 
-Current results: 26/26 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 77/77 helper tests on the host (bash 5.3), and 77/77 inside Termux on the device.
+Current results: 26/26 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 82/82 helper tests on the host (bash 5.3), and 82/82 inside Termux on the device.
 
 ## Tested on hardware
 
@@ -89,6 +98,7 @@ Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:
 | Node.js, Python, PostgreSQL 18.7, Redis 8.12, Nginx install, start/stop, status and logs (psql query, `PONG`, HTTP 200) | ✅ |
 | Playwright (playwright-core 1.65.2) job over CDP, output and history in app | ✅ |
 | **GitHub Network Builder** (local MV3 extension): installed through the app, check passed (service worker `background.js` running, `dashboard.html` rendered as "GitHub Network Builder"). Extension ID computed by the app matched Chromium's; dashboard confirmed visually in window mode. Its own suite: build ✓, `tsc` ✓, 7/7 tests ✓. No token entered and no follows performed. | ✅ |
+| **Touch in the browser window** (on device, real taps): link tap navigates, one-finger scroll, address bar and in-page text field typed with the soft keyboard (wikipedia.org → search "termux"), ◀/▶/⟳/URL/+Tab keys, tab switching, Exit back to DroidRuntime and Show again, landscape rotation reflow and tap, keyboard-open reflow; history and cookies kept across stop/start | ✅ |
 | Dashboard: Android memory/storage, Termux CPU (1 s sampled), Termux process list | ✅ |
 | Scheduled jobs (WorkManager): 15 min job ran on its own at 19:30 with the app in the background, exit 0, output recorded | ✅ |
 

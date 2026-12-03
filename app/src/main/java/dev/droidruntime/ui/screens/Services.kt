@@ -49,10 +49,9 @@ private fun ServiceCard(vm: AppViewModel, r: Recipe) {
         s?.state == "crashed" -> Label("Stopped unexpectedly", Tone.Bad)
         else -> Label("Stopped", Tone.Neutral)
     }
-    val icon = when (r.id) { "nodejs" -> Icons.Outlined.Javascript; "python" -> Icons.Outlined.Code; "postgresql" -> Icons.Outlined.Storage; "redis" -> Icons.Outlined.Memory; else -> Icons.Outlined.Dns }
     AppCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconBadge(icon, label.tone.color())
+            BrandLogo(r.id)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(r.name, style = MaterialTheme.typography.titleMedium)

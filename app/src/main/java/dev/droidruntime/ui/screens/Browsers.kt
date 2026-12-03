@@ -61,7 +61,8 @@ fun BrowsersScreen(vm: AppViewModel, nav: Nav) {
         }
 
         if (chromium) AppCard {
-            Expandable("Browser engine") {
+            InfoRow(null, "Chromium", installedVersion(vm, Recipes.chromium).ifBlank { "Installed" }, logo = "chromium")
+            Expandable("Browser engine details") {
                 KeyValue("Installed", installedVersion(vm, Recipes.chromium))
                 KeyValue("Source", "Termux x11-repo package (native ARM64 build)")
                 Spacer(Modifier.height(8.dp))
@@ -108,9 +109,7 @@ private fun BrowserSetup(vm: AppViewModel, onCreate: () -> Unit) {
     val firstRunning = first != null && runtime.any { it.name == first.name && it.state == "running" }
 
     AppCard {
-        Text("Set up your browser", style = MaterialTheme.typography.titleMedium)
-        Text("About 5 minutes on Wi-Fi. You can leave this screen; progress continues in Termux.",
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        InfoRow(null, "Set up your browser", "About 5 minutes on Wi-Fi. You can leave this screen; progress continues in Termux.", logo = "chromium")
         Spacer(Modifier.height(12.dp))
 
         SetupStepRow(1, "Check requirements", when { prereqOk -> StepStatus.Done; conn !is Connection.Ok -> StepStatus.Current; else -> StepStatus.Blocked },
@@ -174,9 +173,27 @@ private fun WindowSupport(vm: AppViewModel) {
     val ctx = LocalContext.current
     val t by vm.termux.collectAsState()
     val pkg = rememberInstalled(vm, Recipes.x11)
-    if (t.x11AppInstalled && pkg) return
+    if (t.x11AppInstalled && pkg) {
+        AppCard {
+            Expandable("Using the browser window") {
+                Text("Touch works like any phone browser: tap links and fields, swipe to scroll, use two fingers to zoom.",
+                    style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                listOf(
+                    "◀  ▶" to "Back and forward",
+                    "⟳" to "Reload the page",
+                    "URL" to "Jump to the address bar",
+                    "+Tab" to "Open a new tab",
+                    "⇥" to "Tab key (next field)",
+                    "⌨" to "Show or hide the keyboard (Android Back does the same)",
+                    "Exit" to "Return to DroidRuntime. The browser keeps running; tap Show to go back.",
+                ).forEach { (k, v) -> KeyValue(k, v) }
+            }
+        }
+        return
+    }
     AppCard {
-        InfoRow(Icons.Outlined.DesktopWindows, "Window mode", "Lets profiles open in a real browser window. Without it, profiles run in the background for automation.")
+        InfoRow(null, "Window mode", "Lets profiles open in a real browser window. Without it, profiles run in the background for automation.", logo = "x11")
         Spacer(Modifier.height(8.dp))
         if (!t.x11AppInstalled) {
             Text("1. Install the Termux:X11 app.", style = MaterialTheme.typography.bodyMedium)
@@ -352,6 +369,7 @@ private fun ConfigureDialog(vm: AppViewModel, p: BrowserProfile, rt: ProfileRunt
 private fun ProfileExtensionsDialog(vm: AppViewModel, p: BrowserProfile, nav: Nav, onDismiss: () -> Unit) {
     val exts by vm.extensions.collectAsState()
     val checks by vm.checks.collectAsState()
+    val icons by vm.extensionIcons.collectAsState()
     val busy by vm.busy.collectAsState()
     val runtime by vm.profileRuntime.collectAsState()
     val running = runtime.any { it.name == p.name && it.state == "running" }
@@ -370,6 +388,8 @@ private fun ProfileExtensionsDialog(vm: AppViewModel, p: BrowserProfile, nav: Na
                 val checking = "check-${e.dir}-${p.name}" in busy
                 Column(Modifier.padding(vertical = 6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        ExtensionLogo(icons[e.dir], e.name, 32.dp)
+                        Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(e.name.ifBlank { e.dir }, style = MaterialTheme.typography.bodyLarge)
                             Text("Version ${e.version}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -111,6 +111,11 @@ if command -v jq >/dev/null && command -v unzip >/dev/null && command -v zip >/d
   expect_rc  "unpacked dir outside allowed roots rejected" 2 drt ext-install-dir dir2 /etc
   expect_rc  "symlink escape rejected" 2 bash -c "ln -s /etc '$HOME/link' && bash '$DRT_SRC' ext-install-dir dir3 '$HOME/link'"
   expect_rc  "browser-start with missing extension rejected" 2 bash -c "PATH=\"$T/fakebin:\$PATH\" bash '$DRT_SRC' browser-start p2 headless 9333 ghost -"
+  printf '\x89PNG\r\n\x1a\nfakeicon' > "$HOME/.drt/extensions/dir1/i48.png"
+  jq '.icons = {"16": "nope.png", "48": "/i48.png", "512": "huge.png"}' "$HOME/.drt/extensions/dir1/manifest.json" > "$T/m" && mv "$T/m" "$HOME/.drt/extensions/dir1/manifest.json"
+  expect_out "ext-icon picks largest <=128 that exists" "^$(base64 -w0 "$HOME/.drt/extensions/dir1/i48.png")$" drt ext-icon dir1
+  jq '.icons = {"48": "../../../../etc/hostname"}' "$HOME/.drt/extensions/dir1/manifest.json" > "$T/m" && mv "$T/m" "$HOME/.drt/extensions/dir1/manifest.json"
+  expect_rc  "ext-icon refuses paths outside the extension" 2 drt ext-icon dir1
   expect_out "ext-id is 32 chars a-p" '^[a-p]{32}$' drt ext-id dir1
   expect_out "ext-id is derived from path" "^$(printf '%s' "$(realpath "$HOME/.drt/extensions/dir1")" | sha256sum | cut -c1-32 | tr '0-9a-f' 'a-p')$" drt ext-id dir1
   expect_rc  "ext-id unknown extension" 2 drt ext-id ghost
@@ -122,6 +127,13 @@ if command -v jq >/dev/null && command -v unzip >/dev/null && command -v zip >/d
 else
   echo "  skip extension tests (need jq, unzip, zip)"
 fi
+
+echo "== window mode"
+# Only meaningful where Termux:X11's tool is absent; on a device running it would change real settings.
+if command -v termux-x11-preference >/dev/null; then echo "  skip x11-prefs negative test (termux-x11-preference present)"
+else expect_rc "x11-prefs needs Termux:X11 tooling" 2 drt x11-prefs; fi
+grep -q "touchMode 3" "$DRT_SRC" && ok "x11-prefs sets direct touch (mode 3)" || bad "x11-prefs sets direct touch (mode 3)"
+grep -q "<keyboard></keyboard>" "$DRT_SRC" && grep -q "<mouse></mouse>" "$DRT_SRC" && ok "openbox config has no input bindings" || bad "openbox config has no input bindings"
 
 echo "== playwright"
 expect_rc  "pw-run requires playwright" 2 bash -c "echo 'x' | bash '$DRT_SRC' pw-run pw1 9222"

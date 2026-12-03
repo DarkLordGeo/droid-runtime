@@ -53,7 +53,7 @@ fun AutomationScreen(vm: AppViewModel) {
 
         val hasBrowserJobs = jobs.any { it.type == JobType.Playwright }
         if (hasBrowserJobs && !playwright) AppCard {
-            InfoRow(Icons.Outlined.SmartToy, "Browser automation isn't installed", "Browser jobs need Playwright (about 15 MB). It drives your Chromium profiles.")
+            InfoRow(null, logo = "playwright", title = "Browser automation isn't installed", subtitle = "Browser jobs need Playwright (about 15 MB). It drives your Chromium profiles.")
             Spacer(Modifier.height(8.dp)); RecipeControls(vm, Recipes.playwright, installLabel = "Install", showRemove = false)
         }
 
@@ -63,7 +63,7 @@ fun AutomationScreen(vm: AppViewModel) {
             val label = jobLabel(state)
             AppCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconBadge(if (j.type == JobType.Playwright) Icons.Outlined.SmartToy else Icons.Outlined.Terminal, label.tone.color())
+                    BrandLogo(if (j.type == JobType.Playwright) "playwright" else "termux")
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(j.name, style = MaterialTheme.typography.titleMedium)

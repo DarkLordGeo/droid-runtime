@@ -47,8 +47,9 @@ object Recipes {
         packages = listOf("chromium"), approxSizeMb = 900,
     )
     val x11 = Recipe(
-        "x11", "Termux:X11 server", "X server package needed for visible Chromium windows. Requires the Termux:X11 Android app.",
-        Category.Browser, ALL_ARCH, repos = listOf("x11-repo"), packages = listOf("termux-x11-nightly"), approxSizeMb = 60,
+        "x11", "Window support", "Termux:X11 server plus Openbox, which keeps the browser window sized to the screen. Requires the Termux:X11 Android app.",
+        Category.Browser, ALL_ARCH, repos = listOf("x11-repo"), packages = listOf("termux-x11-nightly", "openbox"), approxSizeMb = 70,
+        verify = listOf("pkgs", "termux-x11-nightly", "openbox"),
     )
     val nodejs = Recipe("nodejs", "Node.js", "JavaScript runtime with npm.", Category.Runtime, ALL_ARCH,
         packages = listOf("nodejs"), approxSizeMb = 120)

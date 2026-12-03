@@ -24,6 +24,7 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val profiles by vm.profiles.collectAsState()
     val checks by vm.checks.collectAsState()
     val busy by vm.busy.collectAsState()
+    val icons by vm.extensionIcons.collectAsState()
     val baseReady = rememberInstalled(vm, Recipes.base)
     var fromDir by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf<Extension?>(null) }
@@ -65,7 +66,7 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit) {
         exts?.forEach { e ->
             AppCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconBadge(Icons.Outlined.Extension)
+                    ExtensionLogo(icons[e.dir], e.name)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(e.name.ifBlank { e.dir }, style = MaterialTheme.typography.titleMedium)

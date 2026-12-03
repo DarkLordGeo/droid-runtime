@@ -108,13 +108,14 @@ fun IconBadge(icon: ImageVector, tint: Color = MaterialTheme.colorScheme.primary
 /** Title/subtitle row with optional leading icon and trailing content, at least 56dp tall. */
 @Composable
 fun InfoRow(icon: ImageVector?, title: String, subtitle: String? = null, tint: Color? = null, onClick: (() -> Unit)? = null,
-            trailing: @Composable (() -> Unit)? = null) {
+            logo: String? = null, trailing: @Composable (() -> Unit)? = null) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(RoundedCornerShape(10.dp))
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier).padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (icon != null) { IconBadge(icon, tint ?: MaterialTheme.colorScheme.primary); Spacer(Modifier.width(12.dp)) }
+        if (logo != null) { BrandLogo(logo); Spacer(Modifier.width(12.dp)) }
+        else if (icon != null) { IconBadge(icon, tint ?: MaterialTheme.colorScheme.primary); Spacer(Modifier.width(12.dp)) }
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=18
+DRT_VERSION=21
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -142,7 +142,9 @@ install() { # jobid repos(comma|-) pkg...
 _install() {
   local repos=$1; shift
   export DEBIAN_FRONTEND=noninteractive
-  local APT=(apt-get -y -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef)
+  # Recommended packages are skipped: e.g. openbox recommends a Qt6 settings GUI whose xdg-utils
+  # dependency fails to configure in Termux and leaves dpkg half-configured.
+  local APT=(apt-get -y --no-install-recommends -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef)
   local avail; avail=$(df -k "$HOME" | awk 'NR==2{print $4}')
   echo "[drt] arch: $(uname -m), free storage: $((avail / 1024)) MB"
   if (( avail < 400000 )); then echo "[drt] ERROR: less than 400 MB free storage"; exit 28; fi
@@ -269,6 +271,50 @@ svc_status() {
 # ---------------------------------------------------------------- browser
 x11_running() { pgrep -f 'com.termux.x11' >/dev/null 2>&1 || pgrep -x termux-x11 >/dev/null 2>&1; }
 
+# Window mode runs Openbox purely as a layout manager: every window maximized, no decorations and
+# no key or mouse bindings, so it never intercepts input. It resizes Chromium when the X screen
+# changes size (soft keyboard shown, rotation).
+openbox_ensure() {
+  has openbox || return 1
+  cat > "$D/openbox-rc.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus>
+  <placement><policy>Smart</policy></placement>
+  <theme><name>Clearlooks</name><titleLayout></titleLayout><keepBorder>no</keepBorder><animateIconify>no</animateIconify></theme>
+  <desktops><number>1</number></desktops>
+  <margins><top>0</top><bottom>0</bottom><left>0</left><right>0</right></margins>
+  <keyboard></keyboard>
+  <mouse></mouse>
+  <applications>
+    <application class="*"><decor>no</decor><maximized>true</maximized><focus>yes</focus></application>
+  </applications>
+</openbox_config>
+XML
+  local pid; pid=$(readpid "$D/state/openbox.pid")
+  if ! alive "$pid"; then
+    pid=$(DISPLAY=:0 detach "$D/logs/openbox.log" openbox --config-file "$D/openbox-rc.xml")
+    echo "$pid" > "$D/state/openbox.pid"
+    sleep 1
+  fi
+  alive "$(readpid "$D/state/openbox.pid")"
+}
+
+# Termux:X11 defaults to trackpad emulation: a finger drag moves a relative mouse cursor and a tap
+# clicks wherever that cursor is, not where the finger is. Direct touch sends real XInput2 touch
+# events, which Chromium handles natively (tap where touched, finger scrolling, touch selection).
+# The extra-keys bar becomes a browser control bar. Values are constants; nothing comes from the UI.
+X11_BAR="[[{macro: 'ALT LEFT', display: '◀'}, {macro: 'ALT RIGHT', display: '▶'}, {key: 'F5', display: '⟳'}, {macro: 'CTRL l', display: 'URL'}, {macro: 'CTRL t', display: '+Tab'}, {key: 'TAB', display: '⇥'}, 'KEYBOARD', {key: 'EXIT', display: 'Exit'}]]"
+x11_prefs() {
+  has termux-x11-preference || die "Termux:X11 package is not installed"
+  # The tool needs the Termux:X11 activity alive and otherwise hangs, hence the timeout.
+  # On Android 14+ the key:value argument form cuts values at their first ':', so the bar (which
+  # contains colons) goes through the tool's stdin form, the one used to restore a preference dump.
+  printf '"%s"="%s"\n' touchMode 3 showAdditionalKbd true additionalKbdVisible true extra_keys_config "$X11_BAR" \
+    | timeout 20 termux-x11-preference || die "Termux:X11 did not accept the settings (is its window open?)"
+  timeout 20 termux-x11-preference list | grep -q "^\"touchMode\"=\"Direct touch\"" || die "touch mode was not applied"
+}
+
 browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
   local prof=$1 mode=$2 port=$3 exts=$4 url=$5 geom=${6:-}
   name_ok "$prof"; port_ok "$port"
@@ -309,7 +355,15 @@ browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
     fi
     export DISPLAY=:0
     # No window manager runs inside Termux:X11, so size the window to the display explicitly.
-    if [ -n "$gw" ]; then flags+=(--window-position=0,0 --window-size="$gw,$gh" --force-device-scale-factor="$gs")
+    if openbox_ensure; then
+      # Use the (decoration-less) system frame so Chromium doesn't draw desktop min/max/close buttons.
+      local prefs="$dir/data/Default/Preferences"
+      if [ -f "$prefs" ] && has jq; then
+        jq '.browser.custom_chrome_frame = false' "$prefs" > "$prefs.drt" 2>/dev/null && mv "$prefs.drt" "$prefs" || rm -f "$prefs.drt"
+      else mkdir -p "$dir/data/Default"; [ -f "$prefs" ] || echo '{"browser":{"custom_chrome_frame":false}}' > "$prefs"; fi
+      flags+=(--start-maximized)
+      [ -n "$gs" ] && flags+=(--force-device-scale-factor="$gs")
+    elif [ -n "$gw" ]; then flags+=(--window-position=0,0 --window-size="$gw,$gh" --force-device-scale-factor="$gs")
     else flags+=(--start-maximized); fi
   fi
   [ "$url" = "-" ] || flags+=("$url")
@@ -473,6 +527,20 @@ ext_check() { # profile extdir
   jq -r --arg p "chrome-extension://$id/" '.[] | select(.url | startswith($p)) | "target|\(.type)|\(.url)"' <<< "$list"
 }
 
+# Prints the extension's own icon (largest declared size up to 128px) as base64.
+ext_icon() {
+  name_ok "$1"; local dir="$D/extensions/$1"
+  [ -f "$dir/manifest.json" ] || die "extension '$1' is not installed"
+  local f
+  f=$(jq -r '[(.icons // {}), (.action.default_icon // {} | if type == "string" then {"16": .} else . end)]
+      | add | to_entries | map(select((.key | tonumber? // 0) <= 128)) | sort_by(.key | tonumber? // 0) | last | .value // empty' "$dir/manifest.json")
+  f=${f#/}
+  [ -n "$f" ] && [ -f "$dir/$f" ] || die "no icon"
+  case "$(realpath "$dir/$f")" in "$(realpath "$dir")"/*) ;; *) die "icon outside extension";; esac
+  [ "$(wc -c < "$dir/$f")" -le 262144 ] || die "icon too large"
+  base64 -w0 "$dir/$f"
+}
+
 ext_remove() { name_ok "$1"; rm -rf "${D:?}/extensions/$1"; echo removed; }
 
 # ---------------------------------------------------------------- playwright
@@ -504,6 +572,7 @@ op=${1:-}; shift || true
 case "$op" in
   version) echo "drt=$DRT_VERSION" ;;
   wake-release) wake_release ;;
+  x11-prefs) x11_prefs ;;
   info) info ;;
   pkgs) pkgs "$@" ;;
   job-start) job_start "$@" ;;
@@ -531,6 +600,7 @@ case "$op" in
   ext-remove) ext_remove "$@" ;;
   ext-id) name_ok "$1"; [ -f "$D/extensions/$1/manifest.json" ] || die "extension '$1' is not installed"; ext_id "$D/extensions/$1" ;;
   ext-check) ext_check "$@" ;;
+  ext-icon) ext_icon "$@" ;;
   pw-run) pw_run "$@" ;;
   *) die "unknown operation '$op'" ;;
 esac

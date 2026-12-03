@@ -26,7 +26,7 @@ fun SettingsScreen(vm: AppViewModel, nav: Nav) {
     ScreenScaffold("Settings") {
         SectionHeader("Termux connection")
         AppCard {
-            InfoRow(Icons.Outlined.Terminal, "Termux ${t.versionName}".trim(), ready.title) {
+            InfoRow(null, "Termux ${t.versionName}".trim(), ready.title, logo = "termux") {
                 StatusPill(if (ready.ready) Label("Connected", Tone.Good) else if (ready.step == SetupStep.Connecting) Label("Connecting", Tone.Info) else Label("Needs setup", Tone.Warn))
             }
             if (!ready.ready) Text(ready.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
