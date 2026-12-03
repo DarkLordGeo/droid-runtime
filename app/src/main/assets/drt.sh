@@ -1,0 +1,461 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# DroidRuntime helper. Deployed into $HOME/.drt/bin/drt by the DroidRuntime app.
+#
+# This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
+# Every operation is predefined below and every argument is validated, so UI
+# input is never interpolated into a shell command line.
+DRT_VERSION=11
+set -u
+P="${PREFIX:-/data/data/com.termux/files/usr}"
+D="$HOME/.drt"
+mkdir -p "$D/bin" "$D/logs" "$D/jobs" "$D/state" "$D/profiles" "$D/extensions" "$D/uploads" "$D/pw"
+
+die() { echo "error: $*" >&2; exit 2; }
+name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die "invalid name: '$1'"; }
+port_ok() { [[ "$1" =~ ^[0-9]{4,5}$ ]] && (( $1 >= 1024 && $1 <= 65535 )) || die "invalid port: '$1'"; }
+# Bionic's regex engine rejects large {m,n} bounds, so check URL length separately.
+url_ok() { (( ${#1} <= 2048 )) && [[ "$1" =~ ^(https?://|chrome://|about:)[^[:space:]]+$ ]]; }
+pkg_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || die "invalid package: '$1'"; }
+alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+has() { command -v "$1" >/dev/null 2>&1; }
+readpid() { [ -f "$1" ] && head -n1 "$1" | tr -dc '0-9'; }
+
+# Start a detached process in its own session so RUN_COMMAND returns immediately.
+detach() { # log cmd...
+  local log=$1; shift
+  if has setsid; then setsid nohup "$@" </dev/null >>"$log" 2>&1 &
+  else nohup "$@" </dev/null >>"$log" 2>&1 & fi
+  echo $!
+}
+
+# Kill a pid and its process group.
+kill_tree() {
+  local pid=$1
+  alive "$pid" || return 0
+  kill -TERM -- "-$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do alive "$pid" || return 0; sleep 0.5; done
+  kill -KILL -- "-$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null
+}
+
+# Termux's service stops itself (and Android then kills our detached processes) once it has no
+# sessions, tasks or wake lock. Hold the wake lock while anything long-running is alive.
+wake_hold() { has termux-wake-lock && termux-wake-lock >/dev/null 2>&1; true; }
+wake_release() {
+  local f
+  for f in "$D"/state/*.pid; do [ -f "$f" ] && alive "$(readpid "$f")" && return 0; done
+  for s in postgresql redis nginx; do alive "$(svc_pid "$s")" && return 0; done
+  has termux-wake-unlock && termux-wake-unlock >/dev/null 2>&1; true
+}
+
+# Sum of utime+stime ticks of all processes visible to this uid.
+cpu_ticks() { local f; for f in /proc/[0-9]*/stat; do [ -r "$f" ] && cat "$f"; done 2>/dev/null | awk '{sub(/^.*\) /,""); s+=$12+$13} END{print s+0}'; }
+
+# ---------------------------------------------------------------- jobs
+job_start() { # id [args...]  (job script on stdin)
+  local id=$1; shift; name_ok "$id"
+  local pid; pid=$(readpid "$D/state/$id.pid")
+  alive "$pid" && die "job '$id' is already running (pid $pid)"
+  cat > "$D/jobs/$id.sh"
+  rm -f "$D/state/$id.exit"
+  echo "[drt] job $id started $(date '+%F %T')" > "$D/logs/$id.log"
+  wake_hold
+  pid=$(detach /dev/null bash -c 'bash "$1" "${@:5}" >>"$2" 2>&1; echo $? > "$3"; rm -f "$4"; bash "$HOME/.drt/bin/drt" wake-release' _ \
+        "$D/jobs/$id.sh" "$D/logs/$id.log" "$D/state/$id.exit" "$D/state/$id.pid" "$@")
+  echo "$pid" > "$D/state/$id.pid"
+  echo "pid=$pid"
+}
+
+job_status() { # id [bytes]
+  local id=$1 n=${2:-8000}; name_ok "$id"; [[ "$n" =~ ^[0-9]{1,6}$ ]] || die "bad size"
+  local pid; pid=$(readpid "$D/state/$id.pid")
+  if alive "$pid"; then echo "state=running"
+  elif [ -f "$D/state/$id.exit" ]; then echo "state=done"; echo "exit=$(tr -dc '0-9' < "$D/state/$id.exit")"
+  elif [ -f "$D/logs/$id.log" ]; then echo "state=lost"
+  else echo "state=none"; fi
+  echo "pid=${pid:-}"
+  echo "---"
+  [ -f "$D/logs/$id.log" ] && tail -c "$n" "$D/logs/$id.log"
+  return 0
+}
+
+job_stop() { name_ok "$1"; kill_tree "$(readpid "$D/state/$1.pid")"; rm -f "$D/state/$1.pid"; wake_release; echo "stopped"; }
+
+# ---------------------------------------------------------------- system
+info() {
+  echo "drt=$DRT_VERSION"
+  echo "arch=$(uname -m)"
+  echo "kernel=$(uname -r)"
+  echo "termux_version=${TERMUX_VERSION:-}"
+  echo "cores=$(nproc 2>/dev/null || echo 0)"
+  df -k "$HOME" | awk 'NR==2{print "disk_total_kb="$2; print "disk_avail_kb="$4}'
+  echo "drt_used_kb=$(du -sk "$D" 2>/dev/null | cut -f1)"
+  echo "pkgs=$(dpkg-query -W -f='.\n' 2>/dev/null | wc -l)"
+  local t1 t2; t1=$(cpu_ticks); sleep 1; t2=$(cpu_ticks)
+  local dt=$((t2 - t1)); (( dt < 0 )) && dt=0   # a process exiting between samples can make this negative
+  echo "cpu_ticks_per_s=$dt"
+  echo "self=$$"
+  echo "---"
+  # Processes owned by Termux (Android hides other apps' processes). Builtins only: /proc lists
+  # every pid on the device and forking per entry takes tens of seconds.
+  local f pid ppid rss cmd line st
+  for f in /proc/[0-9]*; do
+    [ -r "$f/cmdline" ] || continue
+    pid=${f#/proc/}
+    [ "$pid" = "$$" ] && continue
+    read -r st < "$f/stat" 2>/dev/null || continue
+    st=${st##*) }; set -- $st; ppid=$2
+    [ "$ppid" = "$$" ] && continue
+    rss=0
+    while read -r line; do [[ "$line" == VmRSS:* ]] && { set -- $line; rss=$2; break; }; done < "$f/status" 2>/dev/null
+    cmd=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null)
+    [ -z "$cmd" ] && continue
+    echo "proc|$pid|$rss|${cmd:0:160}"
+  done
+  return 0
+}
+
+pkgs() { # pkg...
+  for p in "$@"; do
+    pkg_ok "$p"
+    local v; v=$(dpkg-query -W -f='${db:Status-Abbrev}|${Version}' "$p" 2>/dev/null)
+    case "$v" in ii*) echo "$p=${v#*|}";; *) echo "$p=";; esac
+  done
+}
+
+# ---------------------------------------------------------------- install engine
+install() { # jobid repos(comma|-) pkg...
+  local id=$1 repos=$2; shift 2
+  [ "$repos" = "-" ] || { IFS=, read -ra R <<< "$repos"; for r in "${R[@]}"; do pkg_ok "$r"; done; }
+  (( $# > 0 )) || die "no packages"
+  for p in "$@"; do pkg_ok "$p"; done
+  echo 'exec bash "$HOME/.drt/bin/drt" _install "$@"' | job_start "$id" "$repos" "$@"
+}
+
+_install() {
+  local repos=$1; shift
+  export DEBIAN_FRONTEND=noninteractive
+  local APT=(apt-get -y -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef)
+  local avail; avail=$(df -k "$HOME" | awk 'NR==2{print $4}')
+  echo "[drt] arch: $(uname -m), free storage: $((avail / 1024)) MB"
+  if (( avail < 400000 )); then echo "[drt] ERROR: less than 400 MB free storage"; exit 28; fi
+  echo "[drt] step 1/6: updating package lists"
+  "${APT[@]}" update || { echo "[drt] ERROR: apt update failed. Check network or run termux-change-repo."; exit 10; }
+  # Termux is a rolling release: partial upgrades break dynamic linking (CANNOT LINK EXECUTABLE),
+  # so always upgrade everything first. This also completes any interrupted install.
+  echo "[drt] step 2/6: upgrading installed packages (Termux is a rolling release)"
+  dpkg --configure -a || true
+  "${APT[@]}" full-upgrade || { echo "[drt] ERROR: package upgrade failed"; exit 14; }
+  echo "[drt] step 3/6: enabling repositories: $repos"
+  if [ "$repos" != "-" ]; then
+    IFS=, read -ra R <<< "$repos"
+    "${APT[@]}" install "${R[@]}" || exit 11
+    "${APT[@]}" update || exit 10
+    "${APT[@]}" full-upgrade || exit 14
+  fi
+  echo "[drt] step 4/6: installing $*"
+  "${APT[@]}" install "$@" || { echo "[drt] ERROR: package installation failed"; exit 12; }
+  echo "[drt] step 5/6: finishing configuration"
+  dpkg --configure -a || { echo "[drt] ERROR: some packages could not be configured"; exit 15; }
+  echo "[drt] step 6/6: verifying"
+  local bad=0
+  for p in "$@"; do
+    local v; v=$(dpkg-query -W -f='${db:Status-Abbrev}|${Version}' "$p" 2>/dev/null)
+    case "$v" in ii*) echo "[drt] ok $p ${v#*|}";; *) echo "[drt] MISSING $p"; bad=1;; esac
+  done
+  (( bad == 0 )) || exit 13
+  echo "[drt] success"
+}
+
+uninstall() { # jobid pkg...
+  local id=$1; shift; for p in "$@"; do pkg_ok "$p"; done
+  echo 'export DEBIAN_FRONTEND=noninteractive; echo "[drt] removing $*"; apt-get -y remove "$@" && apt-get -y autoremove && echo "[drt] success"' | job_start "$id" "$@"
+}
+
+chromium_bin() { for b in chromium-browser chromium; do has "$b" && { command -v "$b"; return 0; }; done; return 1; }
+
+verify() { # recipe-id
+  case "$1" in
+    chromium) local b; b=$(chromium_bin) || die "chromium not installed"; "$b" --version 2>/dev/null | head -n1 ;;
+    x11) dpkg-query -W -f='termux-x11 ${Version}\n' termux-x11-nightly 2>/dev/null | grep . || die "termux-x11-nightly not installed" ;;
+    nodejs) echo "node $(node --version) / npm $(npm --version 2>/dev/null)" ;;
+    python) python --version 2>&1 ;;
+    postgresql) postgres --version ;;
+    redis) redis-server --version ;;
+    nginx) nginx -v 2>&1 ;;
+    playwright) node -e "console.log('playwright-core ' + require('$D/pw/node_modules/playwright-core/package.json').version)" ;;
+    *) die "unknown recipe $1" ;;
+  esac
+}
+
+playwright_setup() { # jobid
+  echo 'set -e
+echo "[drt] step 1/2: installing nodejs"
+DEBIAN_FRONTEND=noninteractive apt-get -y install nodejs
+cd "$HOME/.drt/pw"
+[ -f package.json ] || npm init -y >/dev/null
+echo "[drt] step 2/2: npm install playwright-core (driver only, browsers are not downloaded)"
+PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --no-fund --no-audit playwright-core
+echo "[drt] success"' | job_start "$1"
+}
+
+# ---------------------------------------------------------------- services
+svc_pid() {
+  case "$1" in
+    postgresql) readpid "$P/var/lib/postgresql/postmaster.pid" ;;
+    redis) readpid "$D/state/redis.pid" ;;
+    nginx) readpid "$P/var/run/nginx.pid" ;;
+  esac
+}
+svc_log() {
+  case "$1" in
+    postgresql) echo "$D/logs/postgresql.log" ;;
+    redis) echo "$D/logs/redis.log" ;;
+    nginx) echo "$P/var/log/nginx/error.log" ;;
+    *) die "no log for $1" ;;
+  esac
+}
+svc() { # action id
+  local a=$1 s=$2
+  case "$s" in postgresql|redis|nginx) ;; *) die "unknown service $s";; esac
+  case "$a" in
+    start)
+      alive "$(svc_pid "$s")" && { echo "already running"; return 0; }
+      wake_hold
+      case "$s" in
+        postgresql)
+          local data="$P/var/lib/postgresql"
+          if [ ! -f "$data/PG_VERSION" ]; then echo "initialising database cluster"; mkdir -p "$data"; initdb -D "$data" || exit 1; fi
+          pg_ctl -D "$data" -l "$D/logs/postgresql.log" -w start ;;
+        redis) redis-server --daemonize yes --pidfile "$D/state/redis.pid" --logfile "$D/logs/redis.log" --dir "$D/state" ;;
+        nginx) mkdir -p "$P/var/log/nginx" "$P/var/run"; nginx ;;
+      esac
+      sleep 1; alive "$(svc_pid "$s")" || { echo "service did not stay up; see logs"; tail -n 20 "$(svc_log "$s")" 2>/dev/null; exit 1; }
+      echo "started" ;;
+    stop)
+      case "$s" in
+        postgresql) pg_ctl -D "$P/var/lib/postgresql" -m fast -w stop ;;
+        redis) redis-cli shutdown 2>/dev/null || kill_tree "$(svc_pid redis)" ;;
+        nginx) nginx -s quit 2>/dev/null || kill_tree "$(svc_pid nginx)" ;;
+      esac
+      for _ in 1 2 3 4 5 6 7 8 9 10; do alive "$(svc_pid "$s")" || { wake_release; echo "stopped"; return 0; }; sleep 0.5; done
+      die "service still running" ;;
+    logs) tail -c 12000 "$(svc_log "$s")" 2>/dev/null; [ "$s" = nginx ] && { echo "--- access.log"; tail -c 4000 "$P/var/log/nginx/access.log" 2>/dev/null; }; return 0 ;;
+    *) die "unknown action $a" ;;
+  esac
+}
+
+# One line per service: svc|id|state|pid|rss_kb
+svc_status() {
+  for s in postgresql redis nginx; do
+    local pid; pid=$(svc_pid "$s")
+    if alive "$pid"; then
+      local rss; rss=$(ps -o rss= -p "$pid" --ppid "$pid" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+      echo "svc|$s|running|$pid|$rss"
+    elif [ -n "$pid" ]; then echo "svc|$s|crashed|$pid|0"
+    else echo "svc|$s|stopped||0"; fi
+  done
+}
+
+# ---------------------------------------------------------------- browser
+x11_running() { pgrep -f 'com.termux.x11' >/dev/null 2>&1 || pgrep -x termux-x11 >/dev/null 2>&1; }
+
+browser_start() { # profile mode port exts(comma|-) url(-)
+  local prof=$1 mode=$2 port=$3 exts=$4 url=$5
+  name_ok "$prof"; port_ok "$port"
+  case "$mode" in headless|x11) ;; *) die "bad mode";; esac
+  [ "$url" = "-" ] || url_ok "$url" || die "bad url"
+  local bin; bin=$(chromium_bin) || die "Chromium is not installed"
+  local dir="$D/profiles/$prof"
+  mkdir -p "$dir/data"
+  local pid; pid=$(readpid "$D/state/browser-$prof.pid")
+  alive "$pid" && die "profile '$prof' is already running (pid $pid)"
+  curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && die "port $port is already in use"
+  local flags=(--user-data-dir="$dir/data" --no-first-run --no-default-browser-check --disable-dev-shm-usage
+               --password-store=basic --remote-debugging-port="$port")
+  if [ "$exts" != "-" ]; then
+    local list="" e
+    IFS=, read -ra E <<< "$exts"
+    for e in "${E[@]}"; do
+      name_ok "$e"; [ -f "$D/extensions/$e/manifest.json" ] || die "extension '$e' is not installed"
+      list="${list:+$list,}$D/extensions/$e"
+    done
+    flags+=(--load-extension="$list")
+  fi
+  local log="$D/logs/browser-$prof.log"
+  echo "[drt] $(date '+%F %T') starting $prof mode=$mode port=$port" > "$log"
+  if [ "$mode" = headless ]; then
+    flags+=(--headless=new --remote-debugging-address=127.0.0.1)
+  else
+    has termux-x11 || die "Termux:X11 package (termux-x11-nightly) is not installed"
+    if ! x11_running; then
+      detach "$D/logs/x11.log" termux-x11 :0 -ac >/dev/null
+      sleep 2
+    fi
+    export DISPLAY=:0
+    flags+=(--start-maximized)
+  fi
+  [ "$url" = "-" ] || flags+=("$url")
+  echo "[drt] $bin ${flags[*]}" >> "$log"
+  wake_hold
+  pid=$(detach "$log" "$bin" "${flags[@]}")
+  echo "$pid" > "$D/state/browser-$prof.pid"
+  echo "$mode $port" > "$D/state/browser-$prof.meta"
+  echo "pid=$pid"
+  for _ in $(seq 1 30); do
+    if curl -s -m 1 "http://127.0.0.1:$port/json/version" | grep -o '"Browser": *"[^"]*"' ; then echo "cdp=ok"; return 0; fi
+    alive "$pid" || { echo "cdp=dead"; tail -n 25 "$log"; exit 1; }
+    sleep 0.5
+  done
+  echo "cdp=pending"
+}
+
+browser_stop() { name_ok "$1"; local pid; pid=$(readpid "$D/state/browser-$1.pid"); kill_tree "$pid"; rm -f "$D/state/browser-$1.pid"; wake_release; echo "stopped"; }
+
+# profile|name|state|pid|mode|port|rss_kb|size_kb|cdp
+browser_status() {
+  local d
+  for d in "$D"/profiles/*/; do
+    [ -d "$d" ] || continue
+    local n; n=$(basename "$d")
+    local pid; pid=$(readpid "$D/state/browser-$n.pid")
+    local mode="" port=""; [ -f "$D/state/browser-$n.meta" ] && read -r mode port < "$D/state/browser-$n.meta"
+    local st=stopped rss=0 cdp=no
+    if alive "$pid"; then
+      st=running
+      rss=$(ps -e -o rss=,args= 2>/dev/null | grep -F -- "--user-data-dir=$d" | grep -v grep | awk '{s+=$1} END{print s+0}')
+      curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && cdp=yes
+    elif [ -n "$pid" ]; then st=crashed; fi
+    echo "profile|$n|$st|$pid|$mode|$port|$rss|$(du -sk "$d" 2>/dev/null | cut -f1)|$cdp"
+  done
+}
+
+browser_open() { # profile url : opens a tab in a running profile through the DevTools HTTP API
+  name_ok "$1"; url_ok "$2" || die "bad url"
+  local mode port; read -r mode port < "$D/state/browser-$1.meta" 2>/dev/null || die "profile has not been started"
+  alive "$(readpid "$D/state/browser-$1.pid")" || die "profile is not running"
+  curl -s -m 5 -X PUT "http://127.0.0.1:$port/json/new?$2" | grep -o '"url": *"[^"]*"' || die "DevTools did not accept the request"
+}
+
+profile_delete() {
+  name_ok "$1"; alive "$(readpid "$D/state/browser-$1.pid")" && die "stop the profile first"
+  rm -rf "${D:?}/profiles/$1" "$D/state/browser-$1".* "$D/logs/browser-$1.log"; echo "deleted"
+}
+
+# ---------------------------------------------------------------- extensions
+ext_field() { # dir field
+  local dir=$1 v; v=$(jq -r ".$2 // empty" "$dir/manifest.json" 2>/dev/null)
+  if [[ "$v" =~ ^__MSG_(.+)__$ ]]; then
+    local key=${BASH_REMATCH[1]} loc; loc=$(jq -r '.default_locale // "en"' "$dir/manifest.json")
+    local m; m=$(jq -r --arg k "$key" 'to_entries[] | select(.key|ascii_downcase == ($k|ascii_downcase)) | .value.message' "$dir/_locales/$loc/messages.json" 2>/dev/null | head -n1)
+    [ -n "$m" ] && v=$m
+  fi
+  echo "$v" | tr '|\n' '/ ' | cut -c1-200
+}
+
+ext_list() { # ext|dir|name|version|manifest_version|description
+  local d
+  for d in "$D"/extensions/*/; do
+    [ -f "$d/manifest.json" ] || continue
+    echo "ext|$(basename "$d")|$(ext_field "$d" name)|$(ext_field "$d" version)|$(ext_field "$d" manifest_version)|$(ext_field "$d" description)"
+  done
+}
+
+ext_profile() { # profile -> pext|id|name|version
+  name_ok "$1"
+  local m
+  for m in "$D/profiles/$1/data/Default/Extensions"/*/*/manifest.json; do
+    [ -f "$m" ] || continue
+    local d; d=$(dirname "$m")
+    echo "pext|$(basename "$(dirname "$d")")|$(ext_field "$d" name)|$(ext_field "$d" version)"
+  done
+}
+
+ext_place() { # name srcdir
+  local name=$1 src=$2 root
+  root=$(dirname "$(find "$src" -maxdepth 3 -name manifest.json | head -n1)" 2>/dev/null)
+  [ -n "$root" ] && [ -f "$root/manifest.json" ] || die "no manifest.json found in package"
+  jq -e '.manifest_version' "$root/manifest.json" >/dev/null || die "manifest.json is invalid"
+  rm -rf "${D:?}/extensions/$name"; mkdir -p "$D/extensions"
+  cp -r "$root" "$D/extensions/$name"
+  echo "installed $name: $(ext_field "$D/extensions/$name" name) $(ext_field "$D/extensions/$name" version)"
+}
+
+ext_upload() { # begin|chunk|finish name
+  name_ok "$2"; local f="$D/uploads/$2"
+  case "$1" in
+    begin) rm -f "$f.b64" "$f.zip"; rm -rf "$f.d"; : > "$f.b64"; echo ok ;;
+    chunk) cat >> "$f.b64"; echo "bytes=$(wc -c < "$f.b64")" ;;
+    finish)
+      has unzip || die "unzip is not installed (run environment setup)"
+      base64 -d "$f.b64" > "$f.zip" || die "upload is corrupt"
+      mkdir -p "$f.d"
+      unzip -q -o "$f.zip" -d "$f.d"; local rc=$?
+      (( rc <= 1 )) || die "unzip failed ($rc)"
+      ext_place "$2" "$f.d"; rm -rf "$f.b64" "$f.zip" "$f.d" ;;
+    *) die "bad upload action" ;;
+  esac
+}
+
+ext_install_dir() { # name path
+  name_ok "$1"
+  local real; real=$(realpath -e -- "$2" 2>/dev/null) || die "path does not exist: $2"
+  case "$real" in "$HOME"/*|/storage/emulated/0/*|/sdcard/*) ;; *) die "path must be inside Termux home or shared storage";; esac
+  [ -d "$real" ] || die "not a directory"
+  ext_place "$1" "$real"
+}
+
+ext_remove() { name_ok "$1"; rm -rf "${D:?}/extensions/$1"; echo removed; }
+
+# ---------------------------------------------------------------- playwright
+pw_run() { # jobid port  (user code on stdin)
+  local id=$1 port=$2; name_ok "$id"; port_ok "$port"
+  [ -f "$D/pw/node_modules/playwright-core/package.json" ] || die "Playwright is not installed"
+  local f="$D/jobs/$id.mjs"
+  {
+    echo "import { chromium } from '$D/pw/node_modules/playwright-core/index.mjs';"
+    echo "const browser = await chromium.connectOverCDP('http://127.0.0.1:$port');"
+    echo "const context = browser.contexts()[0] ?? await browser.newContext();"
+    echo "const page = await context.newPage();"
+    echo "let code = 0;"
+    echo "try {"
+    cat
+    echo ""
+    echo "} catch (e) { console.error(e?.stack ?? String(e)); code = 1; }"
+    echo "finally { await page.close().catch(() => {}); }"
+    echo "process.exit(code);"
+  } > "$f"
+  echo 'exec node "$1"' | job_start "$id" "$f"
+}
+
+# ---------------------------------------------------------------- dispatch
+op=${1:-}; shift || true
+case "$op" in
+  version) echo "drt=$DRT_VERSION" ;;
+  wake-release) wake_release ;;
+  info) info ;;
+  pkgs) pkgs "$@" ;;
+  job-start) job_start "$@" ;;
+  job-status) job_status "$@" ;;
+  job-stop) job_stop "$@" ;;
+  install) install "$@" ;;
+  _install) _install "$@" ;;
+  uninstall) uninstall "$@" ;;
+  verify) verify "$@" ;;
+  playwright-setup) playwright_setup "$@" ;;
+  svc) svc "$@" ;;
+  svc-status) svc_status ;;
+  browser-start) browser_start "$@" ;;
+  browser-stop) browser_stop "$@" ;;
+  browser-status) browser_status ;;
+  browser-log) name_ok "$1"; tail -c 16000 "$D/logs/browser-$1.log" 2>/dev/null; true ;;
+  browser-open) browser_open "$@" ;;
+  profile-create) name_ok "$1"; mkdir -p "$D/profiles/$1/data"; echo created ;;
+  profile-delete) profile_delete "$@" ;;
+  ext-list) ext_list ;;
+  ext-profile) ext_profile "$@" ;;
+  ext-upload) ext_upload "$@" ;;
+  ext-install-dir) ext_install_dir "$@" ;;
+  ext-remove) ext_remove "$@" ;;
+  pw-run) pw_run "$@" ;;
+  *) die "unknown operation '$op'" ;;
+esac
