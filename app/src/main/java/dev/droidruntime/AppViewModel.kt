@@ -547,6 +547,14 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         // The browser can exit between the check and the call; start it once more and retry.
         if (r.stdout.isBlank() && r.message.contains("not running") && ensureProfileRunning(profile))
             r = bridge.op("ext-call", profile, dir, stdin = message.toString(), timeoutMs = 90_000)
+        // Chromium loads extensions (and new versions of them) only at startup. If the worker is
+        // missing or predates the bridge, restart the profile once and ask again.
+        val stale = r.stdout.contains("background worker is not running") || r.stdout.contains("doesn't offer DroidRuntime settings")
+        if (stale) {
+            toast.tryEmit("Restarting \"$profile\" to load the extension…")
+            bridge.op("browser-stop", profile, timeoutMs = 30_000)
+            if (ensureProfileRunning(profile)) r = bridge.op("ext-call", profile, dir, stdin = message.toString(), timeoutMs = 90_000)
+        }
         if (r.stdout.isNotBlank()) return Bridge.unwrap(r.stdout)
         throw BridgeError(explain(r))
     }

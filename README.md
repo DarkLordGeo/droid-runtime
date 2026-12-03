@@ -45,6 +45,16 @@ Window-mode profiles render through **Termux:X11** (a native X server app). Droi
 - **Control bar.** Termux:X11's extra-keys row becomes `◀ ▶ ⟳ URL +Tab ⇥ ⌨ Exit` (Alt+Left, Alt+Right, F5, Ctrl+L, Ctrl+T, Tab, keyboard toggle, close the window). It's part of Termux:X11's own input layer, not an overlay. **Exit** returns to DroidRuntime and leaves Chromium running; **Show** brings it back. Android Back toggles the keyboard (Termux:X11's default).
 - The settings go through `termux-x11-preference`'s stdin form, because on Android 14+ its `key:value` form cuts values at the first `:`.
 
+## Extension settings and reports
+
+Extensions can expose their own settings and reports to DroidRuntime (Extensions → **Settings & reports**). An extension opts in by defining `globalThis.droidRuntimeBridge(message)` in its service worker and answering `drt.describe`, `drt.set`, `drt.report` and `drt.reports` (format documented in `engine/Bridge.kt`). DroidRuntime:
+
+- Builds the form from the extension's schema: numbers with allowed ranges, lists, switches, and **secrets**. Secrets are write-only and masked: the app shows only whether one is set; a new value is sent to the extension once on stdin and is never stored, logged or put in command arguments.
+- Starts the browser profile if needed, and restarts it once if the extension's worker is missing or outdated (Chromium only loads extensions at startup).
+- Copies reports to `~/.drt/reports/<extension>/` in Termux, lists them, shows each one (totals, follows, problems, raw JSON) and exports them through Android's file picker.
+
+When an extension's files change, the next start of each profile clears that profile's cached service workers. Chromium otherwise kept running the old background script after an update.
+
 ## Install
 
 1. Install **Termux from GitHub or F-Droid** (≥ 0.109). The Google Play build has no RUN_COMMAND support, and the app detects and explains this. Optional: **Termux:X11** for visible Chromium windows, **Termux:Boot** for start-on-boot.
@@ -77,7 +87,7 @@ bash scripts/test-drt.sh         # helper suite: validation/injection, jobs, pro
 `bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
 `ContractTest` fails the build if Kotlin calls a helper operation that `drt.sh` doesn't define.
 
-Current results: 26/26 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 82/82 helper tests on the host (bash 5.3), and 82/82 inside Termux on the device.
+Current results: 30/30 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 91/91 helper tests on the host (bash 5.3), and 91/91 inside Termux on the device.
 
 ## Tested on hardware
 
@@ -99,6 +109,7 @@ Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:
 | Playwright (playwright-core 1.65.2) job over CDP, output and history in app | ✅ |
 | **GitHub Network Builder** (local MV3 extension): installed through the app, check passed (service worker `background.js` running, `dashboard.html` rendered as "GitHub Network Builder"). Extension ID computed by the app matched Chromium's; dashboard confirmed visually in window mode. Its own suite: build ✓, `tsc` ✓, 7/7 tests ✓. No token entered and no follows performed. | ✅ |
 | **Touch in the browser window** (on device, real taps): link tap navigates, one-finger scroll, address bar and in-page text field typed with the soft keyboard (wikipedia.org → search "termux"), ◀/▶/⟳/URL/+Tab keys, tab switching, Exit back to DroidRuntime and Show again, landscape rotation reflow and tap, keyboard-open reflow; history and cookies kept across stop/start | ✅ |
+| **Extension settings bridge** (GitHub Network Builder 1.1.0): settings form loaded from the extension, daily limit 25→10 saved and confirmed in the extension's own storage, invalid token rejected with the extension's message, report generated, copied to the phone and opened in the viewer; typed value not found in any Termux file or app log | ✅ |
 | Dashboard: Android memory/storage, Termux CPU (1 s sampled), Termux process list | ✅ |
 | Scheduled jobs (WorkManager): 15 min job ran on its own at 19:30 with the app in the background, exit 0, output recorded | ✅ |
 

@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=24
+DRT_VERSION=25
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -338,15 +338,14 @@ browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
   local dir="$D/profiles/$prof"
   local pid; pid=$(readpid "$D/state/browser-$prof.pid")
   alive "$pid" && die "profile '$prof' is already running (pid $pid)"
-  # A Chromium already running on this profile's data dir (e.g. its pid file was lost) is adopted
-  # instead of failing: two Chromiums can't share a data dir anyway.
+  # A Chromium on this profile's data dir without a pid file is unmanaged (e.g. its pid file was
+  # lost). It can't pick up changed extensions or flags, and two Chromiums can't share a data dir,
+  # so stop it and start fresh.
   local orphan; orphan=$(pgrep -o -f -- "--user-data-dir=$dir/data" 2>/dev/null)
   if alive "$orphan"; then
-    echo "$orphan" > "$D/state/browser-$prof.pid"
-    [ -f "$D/state/browser-$prof.meta" ] || echo "$mode $port" > "$D/state/browser-$prof.meta"
-    echo "pid=$orphan"; echo "adopted=1"
-    curl -s -m 2 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && echo "cdp=ok" || echo "cdp=pending"
-    return 0
+    echo "[drt] stopping unmanaged Chromium (pid $orphan) on this profile" >> "$D/logs/browser-$prof.log.pre"
+    kill -TERM "$orphan" 2>/dev/null; for _ in $(seq 1 16); do alive "$orphan" || break; sleep 0.5; done
+    kill_tree "$orphan"
   fi
   curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && die "port $port is already in use"
   mkdir -p "$dir/data"

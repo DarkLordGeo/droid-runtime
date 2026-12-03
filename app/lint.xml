@@ -7,4 +7,5 @@
     <!-- Dependency versions are pinned to what was verified on device. -->
     <issue id="GradleDependency" severity="informational" />
     <issue id="AndroidGradlePluginVersion" severity="informational" />
+    <issue id="NewerVersionAvailable" severity="informational" />
 </lint>
