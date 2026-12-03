@@ -25,6 +25,7 @@ class JobWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, p
             val req = PeriodicWorkRequestBuilder<JobWorker>(job.intervalMin.coerceAtLeast(15).toLong(), TimeUnit.MINUTES)
                 .setInputData(workDataOf("job" to job.id))
                 .addTag("automation")
+                .addTag("job:${job.id}")
                 .build()
             wm.enqueueUniquePeriodicWork(name(job.id), ExistingPeriodicWorkPolicy.UPDATE, req)
         }

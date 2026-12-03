@@ -17,7 +17,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.toClipEntry
 import kotlinx.coroutines.launch
@@ -30,6 +29,7 @@ import dev.droidruntime.TaskState
 import dev.droidruntime.engine.Recipes
 import dev.droidruntime.termux.TermuxConstants
 import dev.droidruntime.ui.*
+import dev.droidruntime.Tone
 
 private enum class StepState { Done, Todo, Blocked }
 
@@ -54,7 +54,7 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
     }
     fun openUrl(u: String) = runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 
-    ScreenScaffold("Setup", "Connect DroidRuntime to Termux. Each step is checked live.") {
+    ScreenScaffold("Set up DroidRuntime", "A few one-time steps. Each one is checked automatically.", onBack = onDone) {
         Step(1, "Install official Termux",
             when { !t.installed -> StepState.Todo; !t.versionCompatible -> StepState.Blocked; else -> StepState.Done },
             when {
@@ -63,50 +63,50 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
                 !t.versionCompatible -> "Termux ${t.versionName} is too old. Version 0.109 or newer is required."
                 else -> "Termux ${t.versionName} with RUN_COMMAND support detected."
             }) {
-            if (!t.versionCompatible) SmallAction("Get Termux", Icons.Outlined.Download) { openUrl("https://github.com/termux/termux-app/releases/latest") }
+            if (!t.versionCompatible) SecondaryButton("Get Termux", Icons.Outlined.Download) { openUrl("https://github.com/termux/termux-app/releases/latest") }
         }
         Step(2, "Open Termux once", if (connected) StepState.Done else StepState.Todo,
             "Termux downloads its Linux bootstrap on first launch. Open it and wait until you see the prompt.") {
-            SmallAction("Open Termux", Icons.AutoMirrored.Outlined.OpenInNew, enabled = t.installed, tonal = true) { openTermux() }
+            SecondaryButton("Open Termux", Icons.AutoMirrored.Outlined.OpenInNew, enabled = t.installed) { openTermux() }
         }
         Step(3, "Grant command permission", if (t.permissionGranted) StepState.Done else StepState.Todo,
-            "Android permission \"Run commands in Termux environment\" (com.termux.permission.RUN_COMMAND) lets DroidRuntime send predefined operations to Termux.") {
-            if (!t.permissionGranted) SmallAction("Grant permission", Icons.Outlined.Key, enabled = t.runCommandSupported) {
+            "Android will ask whether DroidRuntime may run commands in Termux. DroidRuntime only sends its own predefined operations.") {
+            if (!t.permissionGranted) SecondaryButton("Grant permission", Icons.Outlined.Key, enabled = t.runCommandSupported) {
                 permLauncher.launch(TermuxConstants.PERMISSION_RUN_COMMAND)
             }
         }
         val externalBlocked = conn is Connection.Failed && (conn as Connection.Failed).message.contains("allow-external-apps")
         Step(4, "Allow external apps in Termux",
             if (connected) StepState.Done else if (externalBlocked) StepState.Blocked else StepState.Todo,
-            "Termux ignores other apps until allow-external-apps=true is set. Copy the command below, paste it into Termux and press Enter.") {
+            "Termux only accepts requests from other apps after one setting is changed. Tap Copy, open Termux, long-press to paste, and press Enter.") {
             Text(TermuxConstants.PROPERTIES_COMMAND, style = Mono, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                .background(Color.Black.copy(alpha = 0.35f)).padding(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(10.dp))
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallAction("Copy", Icons.Outlined.ContentCopy, tonal = true) { scope.launch { clip.setClipEntry(android.content.ClipData.newPlainText("DroidRuntime", TermuxConstants.PROPERTIES_COMMAND).toClipEntry()) } }
-                SmallAction("Open Termux", Icons.AutoMirrored.Outlined.OpenInNew, tonal = true) { openTermux() }
+                SecondaryButton("Copy", Icons.Outlined.ContentCopy) { scope.launch { clip.setClipEntry(android.content.ClipData.newPlainText("DroidRuntime", TermuxConstants.PROPERTIES_COMMAND).toClipEntry()) } }
+                SecondaryButton("Open Termux", Icons.AutoMirrored.Outlined.OpenInNew) { openTermux() }
             }
         }
         Step(5, "Test connection",
             when (conn) { is Connection.Ok -> StepState.Done; is Connection.Failed -> StepState.Blocked; else -> StepState.Todo },
             when (val c = conn) {
-                is Connection.Ok -> "Connected. Helper script v${c.helperVersion} deployed to ~/.drt/bin/drt."
+                is Connection.Ok -> "Connected."
                 is Connection.Failed -> c.message
                 Connection.Checking -> "Waiting for Termux…"
-                Connection.Unknown -> "Sends a version request through RUN_COMMAND and deploys the helper script."
+                Connection.Unknown -> "Checks that Termux answers and installs DroidRuntime's helper in Termux."
             }) {
-            SmallAction(if (conn is Connection.Checking) "Testing…" else "Test now", Icons.Outlined.Cable, enabled = conn !is Connection.Checking) { vm.connect() }
+            SecondaryButton(if (conn is Connection.Checking) "Testing…" else "Test now", Icons.Outlined.Cable, enabled = conn !is Connection.Checking) { vm.connect() }
         }
         val baseTask = tasks[Recipes.base.installJobId]
         Step(6, "Install base tools", if (baseInstalled) StepState.Done else StepState.Todo,
-            "Installs jq, unzip, procps and curl (about 15 MB) using pkg.") {
-            if (!baseInstalled) SmallAction(if (baseTask?.state == TaskState.Running) "Installing…" else "Install",
+            "Small tools DroidRuntime uses for status checks and extensions (about 15 MB).") {
+            if (!baseInstalled) SecondaryButton(if (baseTask?.state == TaskState.Running) "Installing…" else "Install",
                 Icons.Outlined.Download, enabled = connected && baseTask?.state != TaskState.Running) { vm.install(Recipes.base) }
         }
-        baseTask?.let { TaskCard(it, onLog = { vm.logView.value = dev.droidruntime.LogView(it.title, it.log) }, onDismiss = { vm.dismissTask(it.key) }) }
+        baseTask?.let { TaskProgress(it, onLog = { vm.logView.value = dev.droidruntime.LogView(it.title, it.log) }, onDismiss = { vm.dismissTask(it.key) }) }
 
-        SectionLabel("Recommended")
-        GlassCard {
+        SectionHeader("Recommended")
+        AppCard {
             Text("Background reliability", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(6.dp))
             Text(
@@ -116,16 +116,16 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
             )
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallAction("Termux app settings", tonal = true) {
+                SecondaryButton("Termux battery settings") {
                     runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:com.termux".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }
-                if (android.os.Build.VERSION.SDK_INT >= 33) SmallAction("Notifications", tonal = true) {
+                if (android.os.Build.VERSION.SDK_INT >= 33) SecondaryButton("Allow notifications") {
                     notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
         }
         Button(onDone, Modifier.fillMaxWidth().height(52.dp), enabled = connected, shape = RoundedCornerShape(16.dp)) {
-            Text(if (connected) "Continue to DroidRuntime" else "Complete the steps above")
+            Text(if (connected) "Done" else "Complete the steps above")
         }
         if (!connected) TextButton(onDone, Modifier.align(Alignment.CenterHorizontally)) { Text("Skip for now") }
     }
@@ -134,7 +134,7 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
 @Composable
 private fun Step(n: Int, title: String, state: StepState, body: String, actions: @Composable ColumnScope.() -> Unit = {}) {
     val tone = when (state) { StepState.Done -> Tone.Good; StepState.Todo -> Tone.Info; StepState.Blocked -> Tone.Bad }
-    GlassCard(accent = if (state == StepState.Blocked) Palette.Bad else null) {
+    AppCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(30.dp).clip(CircleShape).background(tone.color().copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
                 if (state == StepState.Done) Icon(Icons.Outlined.Check, null, tint = tone.color(), modifier = Modifier.size(18.dp))

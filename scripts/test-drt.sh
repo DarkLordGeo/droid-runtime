@@ -111,6 +111,11 @@ if command -v jq >/dev/null && command -v unzip >/dev/null && command -v zip >/d
   expect_rc  "unpacked dir outside allowed roots rejected" 2 drt ext-install-dir dir2 /etc
   expect_rc  "symlink escape rejected" 2 bash -c "ln -s /etc '$HOME/link' && bash '$DRT_SRC' ext-install-dir dir3 '$HOME/link'"
   expect_rc  "browser-start with missing extension rejected" 2 bash -c "PATH=\"$T/fakebin:\$PATH\" bash '$DRT_SRC' browser-start p2 headless 9333 ghost -"
+  expect_out "ext-id is 32 chars a-p" '^[a-p]{32}$' drt ext-id dir1
+  expect_out "ext-id is derived from path" "^$(printf '%s' "$(realpath "$HOME/.drt/extensions/dir1")" | sha256sum | cut -c1-32 | tr '0-9a-f' 'a-p')$" drt ext-id dir1
+  expect_rc  "ext-id unknown extension" 2 drt ext-id ghost
+  expect_rc  "ext-check needs a started profile" 2 drt ext-check nope dir1
+  expect_rc  "ext-check rejects bad names" 2 drt ext-check 'a;b' dir1
   expect_out "ext-remove" 'removed' drt ext-remove demo
   ! drt ext-list | grep -q '^ext|demo|' && ok "removed extension gone" || bad "removed extension gone"
   expect_line "other extension still listed" '^ext\|dir1\|' drt ext-list

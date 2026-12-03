@@ -21,6 +21,21 @@ DroidRuntime UI ──► AppViewModel ──► TermuxBridge (interface)
 - **Long-running work** (installs, browsers, daemons) holds `termux-wake-lock`. Without it, TermuxService stops itself when it has no sessions, tasks or wake lock, and Android then kills its child processes. The lock is released once nothing is running.
 - **State**: DataStore (profiles, jobs, run history). Runtime state is always read live from Termux, never cached as "success".
 
+## Using the app
+
+Five sections, built around tasks:
+
+| Section | What it's for |
+|---|---|
+| **Home** | Answers *Is it ready? What's running? What next?* Readiness with a "Continue setup" button, a suggested next step, warnings that need attention (each with a fix button), running browsers, servers and jobs, quick actions, and recent activity. CPU, memory and processes sit under a collapsed **Diagnostics** section. |
+| **Browsers** | A guided setup (check requirements → install Chromium → verify → create a profile → open) until the first profile exists. After that, profile cards show status, mode, extensions, storage and last opened, with **Open / Show / Stop**, plus **Configure**, **Extensions**, **View log** and **Delete** in the menu. New profiles get a default name and mode; debugging port and data folder are under Configure → Advanced. |
+| **Extensions** (from Browsers) | Install from a .zip/.crx or a folder, turn each one on per profile, and **Check** that it works: DroidRuntime opens the profile if needed, finds the extension in Chromium's DevTools, confirms its background worker runs and its page renders, then stores the result next to the extension. |
+| **Automation** | Jobs from templates or scratch (shell script or browser task), schedule chips, an on/off switch, status labels (Running / Completed / Failed / Scheduled / Disabled), the last result in plain words, the next run from WorkManager, and history with full logs. |
+| **Services** | One card per service: Not installed / Ready / Running / Stopped / Stopped unexpectedly, the address to connect to, memory use, Start/Stop/Restart, and logs and removal in the menu. |
+| **Settings** | Termux connection and setup, background reliability (battery, Termux:Boot), and an **Advanced** section for internals. |
+
+Every action gives feedback: progress with the current step while it runs, a snackbar with the verified result, and on failure a plain explanation with the raw output under "Technical details". Destructive actions ask for confirmation. Dark by default; follows the system light theme.
+
 ## Install
 
 1. Install **Termux from GitHub or F-Droid** (≥ 0.109). The Google Play build has no RUN_COMMAND support, and the app detects and explains this. Optional: **Termux:X11** for visible Chromium windows, **Termux:Boot** for start-on-boot.
@@ -53,7 +68,7 @@ bash scripts/test-drt.sh         # helper suite: validation/injection, jobs, pro
 `bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
 `ContractTest` fails the build if Kotlin calls a helper operation that `drt.sh` doesn't define.
 
-Current results: 16/16 JVM tests, 72/72 helper tests on the host (bash 5.3), and 72/72 inside Termux on the device.
+Current results: 26/26 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 77/77 helper tests on the host (bash 5.3), and 77/77 inside Termux on the device.
 
 ## Tested on hardware
 
@@ -73,6 +88,7 @@ Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:
 | **uBlock Origin Lite 2026.1127.1828** (from GitHub releases): ad and analytics scripts redirected to uBOL's neutered surrogates | ✅ |
 | Node.js, Python, PostgreSQL 18.7, Redis 8.12, Nginx install, start/stop, status and logs (psql query, `PONG`, HTTP 200) | ✅ |
 | Playwright (playwright-core 1.65.2) job over CDP, output and history in app | ✅ |
+| **GitHub Network Builder** (local MV3 extension): installed through the app, check passed (service worker `background.js` running, `dashboard.html` rendered as "GitHub Network Builder"). Extension ID computed by the app matched Chromium's; dashboard confirmed visually in window mode. Its own suite: build ✓, `tsc` ✓, 7/7 tests ✓. No token entered and no follows performed. | ✅ |
 | Dashboard: Android memory/storage, Termux CPU (1 s sampled), Termux process list | ✅ |
 | Scheduled jobs (WorkManager): 15 min job ran on its own at 19:30 with the app in the background, exit 0, output recorded | ✅ |
 

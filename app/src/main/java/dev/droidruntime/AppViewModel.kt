@@ -51,6 +51,9 @@ data class Extension(val dir: String, val name: String, val version: String, val
 data class ProfileExtension(val id: String, val name: String, val version: String)
 data class LogView(val title: String, val text: String, val loading: Boolean = false)
 
+/** A failed action explained in plain language, with technical details available on demand. */
+data class Problem(val title: String, val message: String, val details: String = "")
+
 class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<App>()
     private val bridge get() = ctx.bridge
@@ -71,16 +74,33 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val extensions = MutableStateFlow<List<Extension>?>(null)
     val profileExtensions = MutableStateFlow<Map<String, List<ProfileExtension>>>(emptyMap())
     val logView = MutableStateFlow<LogView?>(null)
+    val problem = MutableStateFlow<Problem?>(null)
     val toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val busy = MutableStateFlow<Set<String>>(emptySet())
 
     val profiles = store.profiles.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val jobs = store.jobs.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val history = store.history.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val checks = store.checks.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Job id -> next run time reported by WorkManager (only for enabled schedules). */
+    val nextRuns: StateFlow<Map<String, Long>> = androidx.work.WorkManager.getInstance(app)
+        .getWorkInfosByTagFlow("automation")
+        .map { infos ->
+            infos.filter { it.state == androidx.work.WorkInfo.State.ENQUEUED }.mapNotNull { info ->
+                val id = info.tags.firstOrNull { it.startsWith("job:") }?.removePrefix("job:") ?: return@mapNotNull null
+                id to info.nextScheduleTimeMillis
+            }.toMap()
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     val connected get() = connection.value is Connection.Ok
 
-    init { refreshDetection(); connect() }
+    init {
+        refreshDetection(); connect()
+        // Re-register schedules so WorkManager carries the current job tags (used for "next run").
+        viewModelScope.launch { store.jobs.first().forEach { JobWorker.sync(ctx, it) } }
+    }
 
     // ------------------------------------------------------------------ setup / connection
 
@@ -279,16 +299,21 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ browsers
 
-    fun createProfile(name: String, visible: Boolean, startUrl: String) = viewModelScope.launch {
-        if (!NAME.matches(name)) { toast.tryEmit("Use 1-40 letters, digits, '-' or '_' and start with a letter or digit"); return@launch }
-        if (profiles.value.any { it.name == name }) { toast.tryEmit("Profile '$name' already exists"); return@launch }
-        if (startUrl.isNotBlank() && !URL.matches(startUrl)) { toast.tryEmit("Start URL must begin with http://, https://, chrome:// or about:"); return@launch }
-        val r = bridge.op("profile-create", name)
-        if (!r.ok) { toast.tryEmit(r.message); return@launch }
-        val used = profiles.value.map { it.port }.toSet()
-        val port = (9222..9322).first { it !in used }
-        store.updateProfiles { it + BrowserProfile(name, port, visible, startUrl = startUrl.trim()) }
-        refreshBrowsers()
+    /** Creates a profile with sensible defaults; [name] null picks "Main", "Profile-2", … */
+    fun createProfile(name: String? = null, visible: Boolean? = null, startUrl: String = "", openAfter: Boolean = false) = action("create-profile") {
+        val existing = profiles.value.map { it.name }
+        val n = name?.trim()?.ifEmpty { null } ?: nextProfileName(existing)
+        if (!NAME.matches(n)) { toast.tryEmit("Names can use letters, digits, - and _ (up to 40 characters)"); return@action }
+        if (n in existing) { toast.tryEmit("A profile named \"$n\" already exists"); return@action }
+        if (startUrl.isNotBlank() && !URL.matches(startUrl.trim())) { toast.tryEmit("The start page must begin with http:// or https://"); return@action }
+        val r = bridge.op("profile-create", n)
+        if (!r.ok) { toast.tryEmit("Couldn't create the profile: ${explain(r)}"); return@action }
+        val p = BrowserProfile(n, nextDebugPort(profiles.value.map { it.port }),
+            visible ?: (termux.value.x11AppInstalled && isInstalled(Recipes.x11)), startUrl = startUrl.trim())
+        store.updateProfiles { it + p }
+        toast.tryEmit("Profile \"$n\" created")
+        refreshRuntime().join()
+        if (openAfter) startProfile(p).join()
     }
 
     fun updateProfile(p: BrowserProfile) = viewModelScope.launch { store.updateProfiles { l -> l.map { if (it.name == p.name) p else it } } }
@@ -297,28 +322,45 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         val r = bridge.op("profile-delete", name)
         if (!r.ok) { toast.tryEmit(r.message); return@action }
         store.updateProfiles { l -> l.filterNot { it.name == name } }
+        toast.tryEmit("Profile \"$name\" deleted")
         store.updateJobs { l -> l.map { if (it.profile == name) it.copy(enabled = false) else it } }
         refreshBrowsers()
     }
 
     fun startProfile(p: BrowserProfile, url: String? = null) = action("profile-${p.name}") {
-        val mode = if (p.visible) "x11" else "headless"
-        if (p.visible && !termux.value.x11AppInstalled) { toast.tryEmit("Install the Termux:X11 app for visible mode"); return@action }
-        val r = bridge.op("browser-start", p.name, mode, p.port.toString(),
+        if (p.visible && (!termux.value.x11AppInstalled || !isInstalled(Recipes.x11))) {
+            toast.tryEmit("Window mode needs Termux:X11. Set it up on the Browsers screen, or switch this profile to background mode.")
+            return@action
+        }
+        val r = bridge.op("browser-start", p.name, if (p.visible) "x11" else "headless", p.port.toString(),
             p.extensions.joinToString(",").ifEmpty { "-" }, (url ?: p.startUrl).ifBlank { "-" },
             *(if (p.visible) arrayOf(x11Geometry()) else emptyArray()), timeoutMs = 60_000)
         if (!r.ok) {
-            logView.value = LogView("Start failed: ${p.name}", "${explain(r)}\n\n${r.stdout}\n${r.stderr}".trim())
+            problem.value = Problem("Couldn't open \"${p.name}\"", explainStart(r), "${r.stdout}\n${r.stderr}".trim())
         } else {
-            if (r.stdout.contains("cdp=pending")) toast.tryEmit("Chromium started; DevTools endpoint not answering yet")
+            store.updateProfiles { l -> l.map { if (it.name == p.name) it.copy(lastStartedAt = System.currentTimeMillis()) else it } }
+            if (r.stdout.contains("cdp=ok")) toast.tryEmit("\"${p.name}\" is running")
+            else toast.tryEmit("\"${p.name}\" started; still waiting for it to respond")
             if (p.visible) openX11()
         }
-        refreshBrowsers()
+        refreshRuntime()
+    }
+
+    private fun explainStart(r: ExecResult): String {
+        val all = r.message + "\n" + r.stdout
+        return when {
+            all.contains("already in use") -> "Another program is using this profile's debugging port. Change the port under Configure → Advanced, or stop the other browser."
+            all.contains("already running") -> "This profile is already running."
+            all.contains("not installed") && all.contains("extension") -> "One of this profile's extensions was removed. Open Extensions and turn it off."
+            all.contains("Chromium is not installed") -> "Chromium isn't installed. Install it on the Browsers screen."
+            all.contains("cdp=dead") -> "Chromium closed right after starting. The technical details below show why."
+            else -> explain(r)
+        }
     }
 
     fun stopProfile(name: String) = action("profile-$name") {
         val r = bridge.op("browser-stop", name, timeoutMs = 30_000)
-        if (!r.ok) toast.tryEmit(r.message)
+        toast.tryEmit(if (r.ok) "\"$name\" stopped" else "Couldn't stop \"$name\": ${r.message}")
         refreshBrowsers()
     }
 
@@ -397,10 +439,55 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         refreshExtensions()
     }
 
+    /** Starts the profile if needed, then verifies the extension really loaded and stores the result. */
+    fun checkExtension(profile: BrowserProfile, dir: String) = action("check-$dir-${profile.name}") {
+        if (dir !in profile.extensions) { toast.tryEmit("Turn the extension on for \"${profile.name}\" first"); return@action }
+        val running = profileRuntime.value.firstOrNull { it.name == profile.name }?.state == "running"
+        if (!running) {
+            startProfile(profile).join()
+            if (profileRuntime.value.firstOrNull { it.name == profile.name }?.state != "running") {
+                record(dir, profile, false, "Profile couldn't be started", problem.value?.details.orEmpty()); return@action
+            }
+        }
+        var restarted = false
+        var r = bridge.op("ext-check", profile.name, dir, timeoutMs = 30_000)
+        // A service worker may take a moment to register right after startup.
+        if (r.ok && r.kv()["targets"] == "0") { kotlinx.coroutines.delay(3000); r = bridge.op("ext-check", profile.name, dir, timeoutMs = 30_000) }
+        // Enabled while the profile was already running: Chromium only loads extensions at startup.
+        if (r.ok && running && r.kv()["targets"] == "0" && r.kv()["worker"] != "yes") {
+            bridge.op("browser-stop", profile.name, timeoutMs = 30_000)
+            startProfile(profiles.value.first { it.name == profile.name }).join()
+            restarted = true
+            kotlinx.coroutines.delay(3000)
+            r = bridge.op("ext-check", profile.name, dir, timeoutMs = 30_000)
+        }
+        if (!r.ok) { record(dir, profile, false, "Check couldn't run: ${r.message}", r.stderr); return@action }
+        val kv = r.kv()
+        val worker = kv["worker"] == "yes"
+        val page = kv["page"].orEmpty()
+        val title = kv["page_title"].orEmpty()
+        val pageOk = page.isEmpty() || (title.isNotBlank() && !title.startsWith("chrome-extension://"))
+        val targets = kv["targets"]?.toIntOrNull() ?: 0
+        val loaded = worker || targets > 0 || (page.isNotEmpty() && pageOk)
+        val parts = buildList {
+            add(if (worker) "background worker running" else "no background worker")
+            if (page.isNotEmpty()) add(if (pageOk) "page \"$page\" opened (\"$title\")" else "page \"$page\" did not render")
+        }
+        val passed = loaded && pageOk
+        val summary = (if (passed) "Loaded and working: " else if (loaded) "Loaded with problems: " else "Not loaded: ") + parts.joinToString(", ") +
+            if (restarted) " (profile restarted to load it)" else ""
+        record(dir, profile, passed, summary, "Extension ID ${kv["id"]}\n${kv["name"]} ${kv["version"]}\n\n" + r.afterSeparator().ifBlank { "(no DevTools targets)" })
+    }
+
+    private suspend fun record(dir: String, p: BrowserProfile, passed: Boolean, summary: String, details: String) {
+        store.addCheck(dev.droidruntime.data.ExtensionCheck(dir, p.name, System.currentTimeMillis(), passed, summary, details))
+        toast.tryEmit(if (passed) "Extension check passed" else "Extension check failed")
+    }
+
     fun toggleExtension(profile: BrowserProfile, dir: String, enabled: Boolean) = viewModelScope.launch {
         store.updateProfiles { l -> l.map { if (it.name == profile.name) it.copy(extensions = if (enabled) (it.extensions + dir).distinct() else it.extensions - dir) else it } }
         if (profileRuntime.value.any { it.name == profile.name && it.state == "running" })
-            toast.tryEmit("Restart '${profile.name}' to apply extension changes")
+            toast.tryEmit("Restart \"${profile.name}\" to apply this change")
     }
 
     // ------------------------------------------------------------------ services
@@ -410,10 +497,12 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (action == "restart") {
             recipe.stop?.let { opList(it) }
             val r = opList(recipe.start!!)
-            if (!r.ok) logView.value = LogView("${recipe.name} restart failed", (r.stdout + "\n" + r.stderr).trim())
+            if (!r.ok) problem.value = Problem("${recipe.name} didn't restart", "The service didn't stay running. Check its log for the reason.", (r.stdout + "\n" + r.stderr).trim())
+            else toast.tryEmit("${recipe.name} restarted")
         } else if (cmd != null) {
             val r = opList(cmd)
-            if (!r.ok) logView.value = LogView("${recipe.name} $action failed", (r.stdout + "\n" + r.stderr).trim())
+            if (!r.ok) problem.value = Problem("${recipe.name} didn't $action", if (action == "start") "The service didn't stay running. Check its log for the reason." else r.message, (r.stdout + "\n" + r.stderr).trim())
+            else toast.tryEmit("${recipe.name} ${if (action == "start") "is running" else "stopped"}")
         }
         refreshServices()
     }
@@ -428,8 +517,15 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun saveJob(job: AutoJob) = viewModelScope.launch {
         if (job.name.isBlank() || job.content.isBlank()) { toast.tryEmit("Name and script are required"); return@launch }
         if (job.type == JobType.Playwright && profiles.value.none { it.name == job.profile }) { toast.tryEmit("Choose a browser profile"); return@launch }
+        val isNew = jobs.value.none { it.id == job.id }
         store.updateJobs { l -> if (l.any { it.id == job.id }) l.map { if (it.id == job.id) job else it } else l + job }
         JobWorker.sync(ctx, job)
+        toast.tryEmit(when {
+            job.intervalMin > 0 && !job.enabled -> "\"${job.name}\" saved; its schedule is off"
+            job.intervalMin > 0 -> "\"${job.name}\" scheduled: ${scheduleText(job.intervalMin).lowercase()}"
+            isNew -> "\"${job.name}\" created"
+            else -> "\"${job.name}\" saved"
+        })
     }
 
     fun setJobEnabled(job: AutoJob, enabled: Boolean) = saveJob(job.copy(enabled = enabled))
@@ -437,6 +533,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun deleteJob(job: AutoJob) = viewModelScope.launch {
         store.updateJobs { l -> l.filterNot { it.id == job.id } }
         JobWorker.cancel(ctx, job.id)
+        toast.tryEmit("\"${job.name}\" deleted")
     }
 
     fun runJob(job: AutoJob) {
@@ -445,7 +542,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
             runningJobs.update { it + (job.id to "Starting…") }
             val rec = AutomationRunner.run(bridge, store, job, "manual") { s -> runningJobs.update { it + (job.id to s.log) } }
             runningJobs.update { it - job.id }
-            toast.tryEmit("${job.name}: " + if (rec.exitCode == 0) "succeeded" else "failed (${rec.exitCode ?: "no exit code"})")
+            toast.tryEmit("${job.name}: " + if (rec.exitCode == 0) "completed" else "failed. ${explainRun(rec)}")
         }
     }
 

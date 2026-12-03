@@ -12,19 +12,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import dev.droidruntime.AppViewModel
+import dev.droidruntime.*
+import dev.droidruntime.engine.Recipes
 import dev.droidruntime.ui.*
 
+/** Extension library: install, see where each extension is used and whether it was verified, remove. */
 @Composable
-fun ExtensionsScreen(vm: AppViewModel) {
+fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val exts by vm.extensions.collectAsState()
     val profiles by vm.profiles.collectAsState()
-    val profileExts by vm.profileExtensions.collectAsState()
-    val pkgs by vm.packages.collectAsState()
+    val checks by vm.checks.collectAsState()
     val busy by vm.busy.collectAsState()
+    val baseReady = rememberInstalled(vm, Recipes.base)
     var fromDir by remember { mutableStateOf(false) }
-    var confirmRemove by remember { mutableStateOf<String?>(null) }
+    var confirmRemove by remember { mutableStateOf<Extension?>(null) }
     LaunchedEffect(Unit) { vm.refreshExtensions() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -34,91 +36,85 @@ fun ExtensionsScreen(vm: AppViewModel) {
             vm.installExtensionFile(uri, name)
         }
     }
-    val uploading = "ext-upload" in busy
+    val installing = "ext-upload" in busy
+    val now = System.currentTimeMillis()
 
-    ScreenScaffold("Extensions", "Unpacked Chromium extensions, loaded per profile", actions = {
-        IconButton({ vm.refreshExtensions() }) { Icon(Icons.Outlined.Refresh, "Refresh") }
-    }) {
-        Notice("Extensions loaded here are passed to Chromium with --load-extension at start. They work in visible profiles, " +
-            "and in headless profiles (new headless mode) for automation. Toolbar UI and popups only exist in visible mode.")
-        if (pkgs["unzip"].isNullOrEmpty() || pkgs["jq"].isNullOrEmpty())
-            Notice("Base tools (jq, unzip) are missing. Install them from Settings › Environment.", Tone.Warn, Icons.Outlined.Warning)
-        GlassCard {
-            Text("Install extension", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text("Pick a .zip or .crx package, or point to an unpacked folder that contains manifest.json.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    ScreenScaffold("Extensions", "Install once, then turn on per browser profile", onBack = onBack) {
+        if (!baseReady) Notice("Installing extensions needs the base tools. Install them in Settings → Advanced.", Tone.Warn, Icons.Outlined.WarningAmber)
+        AppCard {
+            Text("Add an extension", style = MaterialTheme.typography.titleMedium)
+            Text("Choose a .zip or .crx file (for example a release from GitHub), or a folder that contains manifest.json.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallAction(if (uploading) "Installing…" else "Package file", Icons.Outlined.FileUpload, enabled = !uploading && vm.connected) {
+            if (installing) {
+                LinearProgressIndicator(Modifier.fillMaxWidth()); Spacer(Modifier.height(4.dp))
+                Text("Copying the extension into Termux and checking its manifest…", style = MaterialTheme.typography.bodySmall)
+            } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton("Choose file", Icons.Outlined.FileUpload, enabled = vm.connected && baseReady) {
                     picker.launch(arrayOf("application/zip", "application/x-chrome-extension", "application/octet-stream"))
                 }
-                SmallAction("Unpacked folder", Icons.Outlined.FolderOpen, tonal = true, enabled = !uploading && vm.connected) { fromDir = true }
+                SecondaryButton("From folder", Icons.Outlined.FolderOpen, enabled = vm.connected && baseReady) { fromDir = true }
             }
-            if (uploading) { Spacer(Modifier.height(10.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
         }
 
-        SectionLabel("Installed (${exts?.size ?: 0})")
+        SectionHeader("Installed")
         when {
-            exts == null -> GlassCard { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            exts!!.isEmpty() -> EmptyState(Icons.Outlined.Extension, "No extensions", "Installed extensions are stored in ~/.drt/extensions.")
+            exts == null -> AppCard { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            exts!!.isEmpty() -> EmptyState(Icons.Outlined.Extension, "No extensions yet", "Extensions you add appear here.")
         }
         exts?.forEach { e ->
-            GlassCard {
+            AppCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconBadge(Icons.Outlined.Extension, Palette.Accent)
+                    IconBadge(Icons.Outlined.Extension)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(e.name.ifBlank { e.dir }, style = MaterialTheme.typography.titleMedium)
-                        Text("v${e.version} · manifest v${e.manifestVersion} · ${e.dir}", style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Version ${e.version}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    IconButton({ confirmRemove = e.dir }) { Icon(Icons.Outlined.Delete, "Remove") }
+                    IconButton({ confirmRemove = e }) { Icon(Icons.Outlined.Delete, "Remove ${e.name}") }
                 }
-                if (e.description.isNotBlank()) Text(e.description, style = MaterialTheme.typography.bodySmall,
+                if (e.description.isNotBlank()) Text(e.description, style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3)
-                if (profiles.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text("Enabled in profiles", style = MaterialTheme.typography.labelMedium)
-                    profiles.forEach { p ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${p.name} (${if (p.visible) "visible" else "headless"})", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                            Switch(e.dir in p.extensions, { vm.toggleExtension(p, e.dir, it) })
+                if (e.manifestVersion == "2") Notice("This is a Manifest V2 extension. Current Chromium no longer runs these.", Tone.Warn, Icons.Outlined.WarningAmber)
+                Spacer(Modifier.height(8.dp))
+                if (profiles.isEmpty()) Text("Create a browser profile to use this extension.", style = MaterialTheme.typography.bodySmall)
+                profiles.forEach { p ->
+                    val on = e.dir in p.extensions
+                    val check = checks.firstOrNull { it.extension == e.dir && it.profile == p.name }
+                    val checking = "check-${e.dir}-${p.name}" in busy
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Use in ${p.name}", style = MaterialTheme.typography.bodyLarge)
+                            if (on && check != null) Text((if (check.passed) "Verified working" else "Check failed") + " · ${relativeTime(check.checkedAt, now)}",
+                                style = MaterialTheme.typography.bodySmall, color = (if (check.passed) Tone.Good else Tone.Bad).color())
                         }
+                        if (on) TextButton({ vm.checkExtension(p, e.dir) }, enabled = !checking) { Text(if (checking) "Checking…" else "Check") }
+                        Switch(on, { vm.toggleExtension(p, e.dir, it) })
                     }
-                } else Text("Create a browser profile to enable this extension.", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-
-        if (profiles.isNotEmpty()) SectionLabel("Installed inside profiles")
-        profiles.forEach { p ->
-            GlassCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(p.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                    TextButton({ vm.openInProfile(p, "chrome://extensions") }, enabled = p.visible) { Text("chrome://extensions") }
+                    if (on && check != null && !check.passed) CheckResult(vm, check, now)
                 }
-                val list = profileExts[p.name].orEmpty()
-                if (list.isEmpty()) Text("No extensions installed through Chromium itself.", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                list.forEach { KeyValue(it.name.ifBlank { it.id.take(12) }, "v${it.version}") }
-                if (!p.visible) Text("Enable visible mode to manage extensions in Chromium's own UI.", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        Text("The check opens the profile if needed, then confirms through Chromium's DevTools that the extension's background worker is running and its page renders.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (fromDir) {
         var name by remember { mutableStateOf("") }
         var path by remember { mutableStateOf(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).path + "/") }
-        AlertDialog({ fromDir = false }, title = { Text("Install unpacked folder") }, text = {
+        val valid = AppViewModel.NAME.matches(name.trim())
+        AlertDialog({ fromDir = false }, title = { Text("Add from a folder") }, text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
-                OutlinedTextField(path, { path = it }, label = { Text("Folder path") }, singleLine = true)
-                Text("Shared-storage paths require running termux-setup-storage in Termux once.", style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(path, { path = it }, label = { Text("Folder containing manifest.json") }, singleLine = true)
+                OutlinedTextField(name, { name = it }, label = { Text("Short name") }, singleLine = true, isError = name.isNotEmpty() && !valid,
+                    supportingText = { Text("Letters, digits, - and _") })
+                Text("Folders in shared storage need Termux's storage access: run termux-setup-storage in Termux once.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-        }, confirmButton = { TextButton({ vm.installExtensionDir(name.trim(), path); fromDir = false }, enabled = AppViewModel.NAME.matches(name.trim())) { Text("Install") } },
+        }, confirmButton = { TextButton({ vm.installExtensionDir(name.trim(), path); fromDir = false }, enabled = valid) { Text("Add") } },
             dismissButton = { TextButton({ fromDir = false }) { Text("Cancel") } })
     }
-    confirmRemove?.let { d -> ConfirmDialog("Remove extension?", "Deletes ~/.drt/extensions/$d and disables it in all profiles.", "Remove",
-        { vm.removeExtension(d) }, { confirmRemove = null }) }
+    confirmRemove?.let { e ->
+        ConfirmDialog("Remove ${e.name.ifBlank { e.dir }}?", "It's removed from DroidRuntime and turned off in every profile. Data it stored inside profiles stays.",
+            "Remove", { vm.removeExtension(e.dir) }, { confirmRemove = null })
+    }
 }

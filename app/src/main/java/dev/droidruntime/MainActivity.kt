@@ -1,7 +1,6 @@
 package dev.droidruntime
 
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -11,7 +10,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -19,25 +17,25 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.droidruntime.ui.DroidTheme
 import dev.droidruntime.ui.LogDialog
-import dev.droidruntime.ui.Palette
+import dev.droidruntime.ui.ProblemDialog
 import dev.droidruntime.ui.screens.*
 
 enum class Tab(val label: String, val icon: ImageVector) {
-    Dashboard("Home", Icons.Outlined.SpaceDashboard),
+    Home("Home", Icons.Outlined.Home),
     Browsers("Browsers", Icons.Outlined.Language),
-    Extensions("Extensions", Icons.Outlined.Extension),
+    Automation("Automation", Icons.Outlined.Schedule),
     Services("Services", Icons.Outlined.Dns),
-    Automation("Automate", Icons.Outlined.Schedule),
     Settings("Settings", Icons.Outlined.Settings),
 }
+
+/** Full-screen destinations opened on top of the tabs. */
+enum class Overlay { None, Setup, Extensions }
+
+/** Navigation callbacks shared by screens. */
+class Nav(val tab: (Tab) -> Unit, val overlay: (Overlay) -> Unit)
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
@@ -51,58 +49,56 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // Re-check after returning from Termux or Android settings.
-        val c = vm.connection.value
         vm.refreshDetection()
+        val c = vm.connection.value
         if (c !is Connection.Ok && c !is Connection.Checking) vm.connect()
     }
+}
 
-    @Composable
-    private fun Root(vm: AppViewModel) {
-        var tab by rememberSaveable { mutableStateOf(Tab.Dashboard) }
-        val conn by vm.connection.collectAsState()
-        var showSetup by rememberSaveable { mutableStateOf<Boolean?>(null) }
-        // Open the wizard automatically on first connection failure.
-        LaunchedEffect(conn) {
-            if (showSetup == null && conn is Connection.Failed) showSetup = true
-            if (showSetup == null && conn is Connection.Ok) showSetup = false
-        }
-        val logView by vm.logView.collectAsState()
-        LaunchedEffect(Unit) { vm.toast.collect { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() } }
+@Composable
+private fun Root(vm: AppViewModel) {
+    var tab by rememberSaveable { mutableStateOf(Tab.Home) }
+    var overlay by rememberSaveable { mutableStateOf(Overlay.None) }
+    val conn by vm.connection.collectAsState()
+    var autoSetupShown by rememberSaveable { mutableStateOf(false) }
+    // A first-time user lands in the guided setup instead of a screen full of disabled controls.
+    LaunchedEffect(conn) {
+        if (!autoSetupShown && conn is Connection.Failed) { overlay = Overlay.Setup; autoSetupShown = true }
+        if (conn is Connection.Ok) autoSetupShown = true
+    }
+    val nav = remember { Nav({ tab = it; overlay = Overlay.None }, { overlay = it }) }
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(Unit) { vm.toast.collect { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(it) } }
+    val logView by vm.logView.collectAsState()
+    val problem by vm.problem.collectAsState()
 
-        Box(
-            Modifier.fillMaxSize().background(
-                Brush.verticalGradient(listOf(Color(0xFF111A33), Palette.Bg, Palette.Bg))
-            )
-        ) {
-            if (showSetup == true) {
-                BackHandler { showSetup = false }
-                Box(Modifier.fillMaxSize().safeDrawingPadding()) { SetupScreen(vm) { showSetup = false } }
-            } else Scaffold(
-                containerColor = Color.Transparent,
-                bottomBar = {
-                    NavigationBar(containerColor = Color(0xF20D1220), tonalElevation = 0.dp) {
-                        Tab.entries.forEach { t ->
-                            NavigationBarItem(
-                                selected = tab == t, onClick = { tab = t },
-                                icon = { Icon(t.icon, t.label) },
-                                label = { Text(t.label, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Clip) },
-                            )
-                        }
-                    }
-                },
-            ) { pad ->
-                AnimatedContent(tab, Modifier.padding(pad), transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "tab") {
-                    when (it) {
-                        Tab.Dashboard -> DashboardScreen(vm) { showSetup = true }
-                        Tab.Browsers -> BrowsersScreen(vm)
-                        Tab.Extensions -> ExtensionsScreen(vm)
-                        Tab.Services -> ServicesScreen(vm)
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            if (overlay == Overlay.None) NavigationBar {
+                Tab.entries.forEach { t ->
+                    NavigationBarItem(selected = tab == t, onClick = { tab = t }, icon = { Icon(t.icon, null) }, label = { Text(t.label) })
+                }
+            }
+        },
+    ) { pad ->
+        Box(Modifier.padding(pad).consumeWindowInsets(pad)) {
+            if (overlay != Overlay.None) BackHandler { overlay = Overlay.None }
+            AnimatedContent(overlay to tab, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "nav") { (o, t) ->
+                when (o) {
+                    Overlay.Setup -> SetupScreen(vm, onDone = { overlay = Overlay.None })
+                    Overlay.Extensions -> ExtensionsScreen(vm, onBack = { overlay = Overlay.None })
+                    Overlay.None -> when (t) {
+                        Tab.Home -> HomeScreen(vm, nav)
+                        Tab.Browsers -> BrowsersScreen(vm, nav)
                         Tab.Automation -> AutomationScreen(vm)
-                        Tab.Settings -> SettingsScreen(vm) { showSetup = true }
+                        Tab.Services -> ServicesScreen(vm)
+                        Tab.Settings -> SettingsScreen(vm, nav)
                     }
                 }
             }
-            logView?.let { LogDialog(it) { vm.closeLog() } }
         }
     }
+    logView?.let { LogDialog(it) { vm.closeLog() } }
+    problem?.let { ProblemDialog(it) { vm.problem.value = null } }
 }

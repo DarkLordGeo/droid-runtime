@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=17
+DRT_VERSION=18
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -428,6 +428,51 @@ ext_install_dir() { # name path
   ext_place "$1" "$real"
 }
 
+# Chromium's id for an unpacked extension: sha256 of the manifest "key" (DER) when present,
+# otherwise of the absolute directory path; first 32 hex digits mapped 0-f -> a-p.
+ext_id() {
+  local dir=$1 key hex
+  key=$(jq -r '.key // empty' "$dir/manifest.json" 2>/dev/null)
+  if [ -n "$key" ]; then hex=$(printf '%s' "$key" | base64 -d 2>/dev/null | sha256sum | cut -c1-32)
+  else hex=$(printf '%s' "$(realpath "$dir")" | sha256sum | cut -c1-32); fi
+  echo "$hex" | tr '0-9a-f' 'a-p'
+}
+
+# Verifies an extension is really loaded in a running profile, using the DevTools HTTP API:
+# its service worker / background page is alive, and one of its pages opens and renders.
+ext_check() { # profile extdir
+  name_ok "$1"; name_ok "$2"
+  local dir="$D/extensions/$2"
+  [ -f "$dir/manifest.json" ] || die "extension '$2' is not installed"
+  local mode port; read -r mode port < "$D/state/browser-$1.meta" 2>/dev/null || die "profile has not been started"
+  alive "$(readpid "$D/state/browser-$1.pid")" || die "profile is not running"
+  local id; id=$(ext_id "$dir")
+  local base="http://127.0.0.1:$port" list
+  list=$(curl -s -m 5 "$base/json/list") || die "DevTools is not responding"
+  echo "id=$id"
+  echo "name=$(ext_field "$dir" name)"
+  echo "version=$(ext_field "$dir" version)"
+  local n; n=$(jq --arg p "chrome-extension://$id/" '[.[] | select(.url | startswith($p))] | length' <<< "$list")
+  echo "targets=$n"
+  echo "worker=$(jq -r --arg p "chrome-extension://$id/" '[.[] | select((.type == "service_worker" or .type == "background_page") and (.url | startswith($p)))] | if length > 0 then "yes" else "no" end' <<< "$list")"
+  # Pick a page to render: options page, action popup, or the first HTML file in the package root.
+  local page; page=$(jq -r '.options_ui.page // .options_page // .action.default_popup // .browser_action.default_popup // empty' "$dir/manifest.json")
+  [ -n "$page" ] || page=$(cd "$dir" && ls *.html 2>/dev/null | head -n1)
+  if [ -n "$page" ]; then
+    page=${page#/}
+    echo "page=$page"
+    local t tid title
+    t=$(curl -s -m 5 -X PUT "$base/json/new?chrome-extension://$id/$page") || true
+    tid=$(jq -r '.id // empty' <<< "$t" 2>/dev/null)
+    sleep 3
+    title=$(curl -s -m 5 "$base/json/list" | jq -r --arg i "$tid" '.[] | select(.id == $i) | .title' 2>/dev/null)
+    echo "page_title=$(printf '%s' "$title" | tr '|\n' '/ ' | cut -c1-120)"
+    [ -n "$tid" ] && curl -s -m 5 "$base/json/close/$tid" >/dev/null
+  else echo "page="; fi
+  echo "---"
+  jq -r --arg p "chrome-extension://$id/" '.[] | select(.url | startswith($p)) | "target|\(.type)|\(.url)"' <<< "$list"
+}
+
 ext_remove() { name_ok "$1"; rm -rf "${D:?}/extensions/$1"; echo removed; }
 
 # ---------------------------------------------------------------- playwright
@@ -484,6 +529,8 @@ case "$op" in
   ext-upload) ext_upload "$@" ;;
   ext-install-dir) ext_install_dir "$@" ;;
   ext-remove) ext_remove "$@" ;;
+  ext-id) name_ok "$1"; [ -f "$D/extensions/$1/manifest.json" ] || die "extension '$1' is not installed"; ext_id "$D/extensions/$1" ;;
+  ext-check) ext_check "$@" ;;
   pw-run) pw_run "$@" ;;
   *) die "unknown operation '$op'" ;;
 esac
