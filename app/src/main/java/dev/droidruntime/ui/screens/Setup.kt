@@ -1,7 +1,7 @@
 package dev.droidruntime.ui.screens
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,15 +11,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.toClipEntry
+import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.droidruntime.AppViewModel
@@ -38,7 +40,8 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
     val conn by vm.connection.collectAsState()
     val pkgs by vm.packages.collectAsState()
     val tasks by vm.tasks.collectAsState()
-    val clip = LocalClipboardManager.current
+    val clip = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { vm.connect() }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     PollWhileResumed(3000) { vm.refreshDetection() }
@@ -49,7 +52,7 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
     fun openTermux() = runCatching {
         ctx.startActivity(ctx.packageManager.getLaunchIntentForPackage(TermuxConstants.TERMUX_PACKAGE)!!.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
-    fun openUrl(u: String) = runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    fun openUrl(u: String) = runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 
     ScreenScaffold("Setup", "Connect DroidRuntime to Termux. Each step is checked live.") {
         Step(1, "Install official Termux",
@@ -64,7 +67,7 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
         }
         Step(2, "Open Termux once", if (connected) StepState.Done else StepState.Todo,
             "Termux downloads its Linux bootstrap on first launch. Open it and wait until you see the prompt.") {
-            SmallAction("Open Termux", Icons.Outlined.OpenInNew, enabled = t.installed, tonal = true) { openTermux() }
+            SmallAction("Open Termux", Icons.AutoMirrored.Outlined.OpenInNew, enabled = t.installed, tonal = true) { openTermux() }
         }
         Step(3, "Grant command permission", if (t.permissionGranted) StepState.Done else StepState.Todo,
             "Android permission \"Run commands in Termux environment\" (com.termux.permission.RUN_COMMAND) lets DroidRuntime send predefined operations to Termux.") {
@@ -80,8 +83,8 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
                 .background(Color.Black.copy(alpha = 0.35f)).padding(10.dp))
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallAction("Copy", Icons.Outlined.ContentCopy, tonal = true) { clip.setText(AnnotatedString(TermuxConstants.PROPERTIES_COMMAND)) }
-                SmallAction("Open Termux", Icons.Outlined.OpenInNew, tonal = true) { openTermux() }
+                SmallAction("Copy", Icons.Outlined.ContentCopy, tonal = true) { scope.launch { clip.setClipEntry(android.content.ClipData.newPlainText("DroidRuntime", TermuxConstants.PROPERTIES_COMMAND).toClipEntry()) } }
+                SmallAction("Open Termux", Icons.AutoMirrored.Outlined.OpenInNew, tonal = true) { openTermux() }
             }
         }
         Step(5, "Test connection",
@@ -114,7 +117,7 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SmallAction("Termux app settings", tonal = true) {
-                    runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.termux")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:com.termux".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }
                 if (android.os.Build.VERSION.SDK_INT >= 33) SmallAction("Notifications", tonal = true) {
                     notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)

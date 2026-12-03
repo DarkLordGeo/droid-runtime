@@ -5,6 +5,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,7 +21,7 @@ import dev.droidruntime.ui.*
 import java.text.SimpleDateFormat
 import java.util.*
 
-private val fmt = SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault())
+private fun fmt(t: Long): String = SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()).format(Date(t))
 
 private const val PW_SAMPLE = """await page.goto('https://example.com');
 console.log('title:', await page.title());"""
@@ -78,12 +79,12 @@ fun AutomationScreen(vm: AppViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(h.jobName, style = MaterialTheme.typography.titleSmall)
-                        Text("${fmt.format(Date(h.startedAt))} · ${(h.endedAt - h.startedAt) / 1000}s · ${h.trigger}",
+                        Text("${fmt(h.startedAt)} · ${(h.endedAt - h.startedAt) / 1000}s · ${h.trigger}",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     StatusPill(if (ok) "exit 0" else "exit ${h.exitCode ?: "?"}", if (ok) Tone.Good else Tone.Bad)
-                    IconButton({ vm.logView.value = LogView("${h.jobName} · ${fmt.format(Date(h.startedAt))}", h.output) }) {
-                        Icon(Icons.Outlined.Article, "Output")
+                    IconButton({ vm.logView.value = LogView("${h.jobName} · ${fmt(h.startedAt)}", h.output) }) {
+                        Icon(Icons.AutoMirrored.Outlined.Article, "Output")
                     }
                 }
             }

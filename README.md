@@ -39,6 +39,22 @@ DroidRuntime UI ──► AppViewModel ──► TermuxBridge (interface)
    - **Install base tools** (jq, unzip, procps, curl)
 4. Browsers → Chromium → **Install** (about 900 MB). Then **New profile** → **Start**.
 
+## Tests
+
+```bash
+./gradlew testDebugUnitTest      # JVM: output parsers, recipe integrity, app/helper contract
+```
+```bash
+bash scripts/test-drt.sh         # helper suite: validation/injection, jobs, profiles, extensions
+```
+
+`scripts/test-drt.sh` uses an isolated temporary `HOME`. It also runs inside Termux on a device:
+`adb push scripts/test-drt.sh app/src/main/assets/drt.sh /data/local/tmp/` and then run
+`bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
+`ContractTest` fails the build if Kotlin calls a helper operation that `drt.sh` doesn't define.
+
+Current results: 16/16 JVM tests, 72/72 helper tests on the host (bash 5.3), and 72/72 inside Termux on the device.
+
 ## Tested on hardware
 
 Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:X11 nightly. Every item below was done through the app UI on the phone and checked independently.
@@ -78,6 +94,8 @@ Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:
 - `info` took 21 s because `/proc` lists every PID on the device and the script forked `awk` for each one. Rewriting it with bash builtins brought it to 1.6 s.
 - Bionic's regex engine rejects `{0,2000}` bounds, so URL validation was split into a length check plus a pattern.
 - Termux builds nginx with `--pid-path=$PREFIX/tmp/nginx.pid`. Status detection now uses that path with a `pgrep` fallback.
+- Tests found three more bugs, all fixed: extension fields had a trailing space; a user-stopped job was reported as "lost"; `browser-start` created the profile directory before validating geometry, so a rejected request left a stray profile behind.
+- Polling went from 2–3 RUN_COMMAND calls per refresh to 1 (`status`). Android had started throttling Termux's notifications (`Package enqueue rate … Shedding`).
 - Compose: the recipe cards didn't recompose after installs because `isInstalled()` read `StateFlow.value` outside the composition. It now reads the collected state.
 
 ## Layout

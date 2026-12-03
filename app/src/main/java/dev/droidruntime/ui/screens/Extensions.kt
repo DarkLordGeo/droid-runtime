@@ -109,7 +109,7 @@ fun ExtensionsScreen(vm: AppViewModel) {
     }
     if (fromDir) {
         var name by remember { mutableStateOf("") }
-        var path by remember { mutableStateOf("/sdcard/Download/") }
+        var path by remember { mutableStateOf(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).path + "/") }
         AlertDialog({ fromDir = false }, title = { Text("Install unpacked folder") }, text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)

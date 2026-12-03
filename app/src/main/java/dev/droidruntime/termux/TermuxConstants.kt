@@ -5,6 +5,7 @@ package dev.droidruntime.termux
  * Mirrored here instead of depending on termux-shared (JitPack-only, large dependency tree).
  * Source: termux-shared/src/main/java/com/termux/shared/termux/TermuxConstants.java
  */
+@Suppress("SdCardPath") // Termux's fixed install prefix, not this app's storage.
 object TermuxConstants {
     const val TERMUX_PACKAGE = "com.termux"
     const val TERMUX_X11_PACKAGE = "com.termux.x11"

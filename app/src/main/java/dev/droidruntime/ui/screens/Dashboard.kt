@@ -26,7 +26,7 @@ fun DashboardScreen(vm: AppViewModel, openSetup: () -> Unit) {
     val svcs by vm.services.collectAsState()
     val browsers by vm.profileRuntime.collectAsState()
     val tasks by vm.tasks.collectAsState()
-    PollWhileResumed(6000) { vm.refreshSys(); vm.refreshServices(); vm.refreshBrowsers() }
+    PollWhileResumed(8000) { vm.refreshSys(); vm.refreshRuntime() }
 
     ScreenScaffold("DroidRuntime", "Linux application manager for Termux", actions = {
         IconButton({ vm.connect(); vm.refreshSys() }) { Icon(Icons.Outlined.Refresh, "Refresh") }

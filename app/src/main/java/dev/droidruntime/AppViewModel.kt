@@ -47,7 +47,6 @@ data class Task(
     val step: Int = 0, val steps: Int = 0, val detail: String = "",
 )
 
-data class ServiceRuntime(val id: String, val state: String, val pid: String, val rssKb: Long)
 data class Extension(val dir: String, val name: String, val version: String, val manifestVersion: String, val description: String)
 data class ProfileExtension(val id: String, val name: String, val version: String)
 data class LogView(val title: String, val text: String, val loading: Boolean = false)
@@ -166,19 +165,17 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         )
     }
 
-    fun refreshBrowsers() = viewModelScope.launch {
+    /** Browser profiles and daemons in a single RUN_COMMAND call, to keep polling cheap. */
+    fun refreshRuntime() = viewModelScope.launch {
         if (!connected) return@launch
-        val r = bridge.op("browser-status")
-        if (r.ok) profileRuntime.value = parseProfiles(r)
+        val r = bridge.op("status")
+        if (!r.ok) return@launch
+        profileRuntime.value = parseProfiles(r)
+        services.value = parseServices(r)
     }
 
-    fun refreshServices() = viewModelScope.launch {
-        if (!connected) return@launch
-        val r = bridge.op("svc-status")
-        if (r.ok) services.value = r.stdout.lines().filter { it.startsWith("svc|") }.map {
-            val f = it.split('|'); ServiceRuntime(f[1], f[2], f[3], f[4].toLongOrNull() ?: 0)
-        }
-    }
+    fun refreshBrowsers() = refreshRuntime()
+    fun refreshServices() = refreshRuntime()
 
     fun verify(recipe: Recipe) = action("verify-${recipe.id}") {
         val r = opList(recipe.verify)

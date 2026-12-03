@@ -37,9 +37,17 @@ suspend fun TermuxBridge.awaitJob(
 data class ProfileRuntime(val name: String, val state: String, val pid: String, val mode: String, val port: String,
                           val rssKb: Long, val sizeKb: Long, val cdp: Boolean)
 
-fun parseProfiles(r: ExecResult) = r.stdout.lines().filter { it.startsWith("profile|") }.map {
+fun parseProfiles(r: ExecResult) = r.stdout.lines().filter { it.startsWith("profile|") }.mapNotNull {
     val f = it.split('|')
+    if (f.size < 9) return@mapNotNull null
     ProfileRuntime(f[1], f[2], f[3], f[4], f[5], f[6].toLongOrNull() ?: 0, f[7].toLongOrNull() ?: 0, f[8] == "yes")
+}
+
+data class ServiceRuntime(val id: String, val state: String, val pid: String, val rssKb: Long)
+
+/** Parses `svc-status` lines: svc|id|state|pid|rss_kb */
+fun parseServices(r: ExecResult) = r.stdout.lines().filter { it.startsWith("svc|") }.mapNotNull {
+    val f = it.split('|'); if (f.size < 5) null else ServiceRuntime(f[1], f[2], f[3], f[4].toLongOrNull() ?: 0)
 }
 
 /** Shared by the UI and the WorkManager worker. */

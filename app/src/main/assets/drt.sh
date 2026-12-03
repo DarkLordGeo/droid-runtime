@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=14
+DRT_VERSION=17
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -78,7 +78,15 @@ job_status() { # id [bytes]
   return 0
 }
 
-job_stop() { name_ok "$1"; kill_tree "$(readpid "$D/state/$1.pid")"; rm -f "$D/state/$1.pid"; wake_release; echo "stopped"; }
+job_stop() {
+  name_ok "$1"
+  local pid; pid=$(readpid "$D/state/$1.pid")
+  kill_tree "$pid"
+  # The wrapper is killed before it can record an exit code; record 143 (SIGTERM) so a
+  # user-stopped job reads as finished rather than as lost.
+  if [ -n "$pid" ] && [ ! -f "$D/state/$1.exit" ]; then echo 143 > "$D/state/$1.exit"; echo "[drt] stopped by user" >> "$D/logs/$1.log"; fi
+  rm -f "$D/state/$1.pid"; wake_release; echo "stopped"
+}
 
 # ---------------------------------------------------------------- system
 info() {
@@ -266,23 +274,29 @@ browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
   name_ok "$prof"; port_ok "$port"
   case "$mode" in headless|x11) ;; *) die "bad mode";; esac
   [ "$url" = "-" ] || url_ok "$url" || die "bad url"
-  local bin; bin=$(chromium_bin) || die "Chromium is not installed"
-  local dir="$D/profiles/$prof"
-  mkdir -p "$dir/data"
-  local pid; pid=$(readpid "$D/state/browser-$prof.pid")
-  alive "$pid" && die "profile '$prof' is already running (pid $pid)"
-  curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && die "port $port is already in use"
-  local flags=(--user-data-dir="$dir/data" --no-first-run --no-default-browser-check --disable-dev-shm-usage --hide-crash-restore-bubble
-               --password-store=basic --remote-debugging-port="$port")
+  # Validate every argument before touching disk so a rejected request leaves no trace.
+  local gw="" gh="" gs=""
+  if [ -n "$geom" ]; then
+    [[ "$geom" =~ ^([0-9]{3,4})x([0-9]{3,4})@([1-3](\.[0-9]{1,2})?)$ ]] || die "bad geometry"
+    gw=${BASH_REMATCH[1]} gh=${BASH_REMATCH[2]} gs=${BASH_REMATCH[3]}
+  fi
+  local list="" e
   if [ "$exts" != "-" ]; then
-    local list="" e
     IFS=, read -ra E <<< "$exts"
     for e in "${E[@]}"; do
       name_ok "$e"; [ -f "$D/extensions/$e/manifest.json" ] || die "extension '$e' is not installed"
       list="${list:+$list,}$D/extensions/$e"
     done
-    flags+=(--load-extension="$list")
   fi
+  local bin; bin=$(chromium_bin) || die "Chromium is not installed"
+  local dir="$D/profiles/$prof"
+  local pid; pid=$(readpid "$D/state/browser-$prof.pid")
+  alive "$pid" && die "profile '$prof' is already running (pid $pid)"
+  curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && die "port $port is already in use"
+  mkdir -p "$dir/data"
+  local flags=(--user-data-dir="$dir/data" --no-first-run --no-default-browser-check --disable-dev-shm-usage --hide-crash-restore-bubble
+               --password-store=basic --remote-debugging-port="$port")
+  [ -n "$list" ] && flags+=(--load-extension="$list")
   local log="$D/logs/browser-$prof.log"
   echo "[drt] $(date '+%F %T') starting $prof mode=$mode port=$port" > "$log"
   if [ "$mode" = headless ]; then
@@ -295,9 +309,7 @@ browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
     fi
     export DISPLAY=:0
     # No window manager runs inside Termux:X11, so size the window to the display explicitly.
-    if [ -n "$geom" ]; then
-      [[ "$geom" =~ ^([0-9]{3,4})x([0-9]{3,4})@([1-3](\.[0-9]{1,2})?)$ ]] || die "bad geometry"
-      flags+=(--window-position=0,0 --window-size="${BASH_REMATCH[1]},${BASH_REMATCH[2]}" --force-device-scale-factor="${BASH_REMATCH[3]}")
+    if [ -n "$gw" ]; then flags+=(--window-position=0,0 --window-size="$gw,$gh" --force-device-scale-factor="$gs")
     else flags+=(--start-maximized); fi
   fi
   [ "$url" = "-" ] || flags+=("$url")
@@ -360,7 +372,8 @@ ext_field() { # dir field
     local m; m=$(jq -r --arg k "$key" 'to_entries[] | select(.key|ascii_downcase == ($k|ascii_downcase)) | .value.message' "$dir/_locales/$loc/messages.json" 2>/dev/null | head -n1)
     [ -n "$m" ] && v=$m
   fi
-  echo "$v" | tr '|\n' '/ ' | cut -c1-200
+  # Fields are '|'-separated on output, so escape '|' and fold newlines; no trailing newline/space.
+  v=${v//|//}; v=${v//$'\n'/ }; printf '%s\n' "${v:0:200}"
 }
 
 ext_list() { # ext|dir|name|version|manifest_version|description
@@ -458,6 +471,7 @@ case "$op" in
   playwright-setup) playwright_setup "$@" ;;
   svc) svc "$@" ;;
   svc-status) svc_status ;;
+  status) browser_status; svc_status ;;
   browser-start) browser_start "$@" ;;
   browser-stop) browser_stop "$@" ;;
   browser-status) browser_status ;;

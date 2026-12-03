@@ -1,7 +1,7 @@
 package dev.droidruntime.ui.screens
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.provider.Settings
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -56,7 +56,7 @@ fun SettingsScreen(vm: AppViewModel, openSetup: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(10.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallAction("Termux app info", tonal = true) { open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.termux"))) }
+                SmallAction("Termux app info", tonal = true) { open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:com.termux".toUri())) }
                 SmallAction("Battery optimisation", tonal = true) { open(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
             }
         }
@@ -68,7 +68,7 @@ fun SettingsScreen(vm: AppViewModel, openSetup: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(10.dp))
             SmallAction("Get Termux:Boot", Icons.Outlined.Download, tonal = true) {
-                open(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/termux/termux-boot/releases/latest")))
+                open(Intent(Intent.ACTION_VIEW, "https://github.com/termux/termux-boot/releases/latest".toUri()))
             }
         }
         SectionLabel("About")

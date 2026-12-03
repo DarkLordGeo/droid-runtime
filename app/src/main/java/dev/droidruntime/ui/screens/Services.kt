@@ -3,6 +3,7 @@ package dev.droidruntime.ui.screens
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -44,7 +45,7 @@ fun ServicesScreen(vm: AppViewModel) {
                         SmallAction("Stop", Icons.Outlined.Stop, enabled = !isBusy) { vm.serviceAction(r, "stop") }
                         SmallAction("Restart", Icons.Outlined.RestartAlt, tonal = true, enabled = !isBusy) { vm.serviceAction(r, "restart") }
                     } else SmallAction("Start", Icons.Outlined.PlayArrow, enabled = !isBusy) { vm.serviceAction(r, "start") }
-                    SmallAction("Logs", Icons.Outlined.Article, tonal = true) { vm.showServiceLog(r) }
+                    SmallAction("Logs", Icons.AutoMirrored.Outlined.Article, tonal = true) { vm.showServiceLog(r) }
                 }
             }
         }

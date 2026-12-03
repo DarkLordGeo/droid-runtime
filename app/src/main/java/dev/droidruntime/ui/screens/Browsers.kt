@@ -4,6 +4,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -128,9 +129,9 @@ private fun ProfileCard(vm: AppViewModel, p: BrowserProfile, rt: ProfileRuntime?
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (running) SmallAction("Stop", Icons.Outlined.Stop, enabled = !isBusy) { vm.stopProfile(p.name) }
             else SmallAction(if (state == "crashed") "Restart" else "Start", Icons.Outlined.PlayArrow, enabled = !isBusy && chromiumInstalled) { vm.startProfile(p) }
-            if (running && p.visible) SmallAction("Show", Icons.Outlined.OpenInNew, tonal = true) { vm.openX11() }
+            if (running && p.visible) SmallAction("Show", Icons.AutoMirrored.Outlined.OpenInNew, tonal = true) { vm.openX11() }
             SmallAction("Open URL", Icons.Outlined.Link, tonal = true, enabled = chromiumInstalled && !isBusy) { openUrl = true }
-            SmallAction("Logs", Icons.Outlined.Article, tonal = true) { vm.showBrowserLog(p.name) }
+            SmallAction("Logs", Icons.AutoMirrored.Outlined.Article, tonal = true) { vm.showBrowserLog(p.name) }
             SmallAction("Port", Icons.Outlined.SettingsEthernet, tonal = true, enabled = !running) { editPort = true }
             SmallAction("Delete", Icons.Outlined.Delete, tonal = true, enabled = !running && !isBusy) { confirmDelete = true }
         }

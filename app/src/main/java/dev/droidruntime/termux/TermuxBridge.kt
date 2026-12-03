@@ -73,7 +73,7 @@ class RunCommandBridge(private val context: Context) : TermuxBridge {
                 if (stdin != null) putExtra(TermuxConstants.EXTRA_STDIN, stdin)
             }
             try {
-                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+                context.startForegroundService(intent)
             } catch (e: SecurityException) {
                 return ExecResult(-1, "", "", "Permission denied: grant DroidRuntime the \"Run commands in Termux environment\" permission. (${e.message})")
             } catch (e: Exception) {

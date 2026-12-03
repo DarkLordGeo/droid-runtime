@@ -17,8 +17,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.toClipEntry
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -108,7 +109,7 @@ fun IconBadge(icon: ImageVector, tint: Color = MaterialTheme.colorScheme.primary
 }
 
 @Composable
-fun Metric(label: String, value: String, sub: String? = null, progress: Float? = null, modifier: Modifier = Modifier, tone: Tone = Tone.Info) {
+fun Metric(label: String, value: String, modifier: Modifier = Modifier, sub: String? = null, progress: Float? = null, tone: Tone = Tone.Info) {
     GlassCard(modifier) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(6.dp))
@@ -207,13 +208,14 @@ fun TaskCard(task: Task, onLog: () -> Unit, onDismiss: () -> Unit) {
 
 @Composable
 fun LogDialog(view: LogView, onClose: () -> Unit) {
-    val clip = LocalClipboardManager.current
+    val clip = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth(0.95f).fillMaxHeight(0.85f), shape = CardShape, color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(view.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    IconButton({ clip.setText(AnnotatedString(view.text)) }) { Icon(Icons.Outlined.ContentCopy, "Copy") }
+                    IconButton({ scope.launch { clip.setClipEntry(android.content.ClipData.newPlainText("DroidRuntime", view.text).toClipEntry()) } }) { Icon(Icons.Outlined.ContentCopy, "Copy") }
                     IconButton(onClose) { Icon(Icons.Outlined.Close, "Close") }
                 }
                 Box(
