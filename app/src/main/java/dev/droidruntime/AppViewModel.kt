@@ -442,7 +442,12 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
             i += 384_000
         }
         if (r.ok) r = bridge.op("ext-upload", "finish", name, timeoutMs = 60_000)
-        toast.tryEmit(if (r.ok) r.stdout.trim().lines().last() else "Install failed: ${r.message}")
+        if (r.ok) {
+            // A running profile keeps the old copy until Chromium restarts.
+            val stale = profiles.value.filter { name in it.extensions && profileRuntime.value.any { rt -> rt.name == it.name && rt.state == "running" } }
+            toast.tryEmit(r.stdout.trim().lines().last() + if (stale.isNotEmpty()) ". Restart ${stale.joinToString { "\"${it.name}\"" }} to load it." else "")
+            extensionIcons.update { it - name }
+        } else toast.tryEmit("Install failed: ${r.message}")
         refreshExtensions()
     }
 
@@ -467,6 +472,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         val running = profileRuntime.value.firstOrNull { it.name == profile.name }?.state == "running"
         if (!running) {
             startProfile(profile).join()
+            refreshRuntime().join()
             if (profileRuntime.value.firstOrNull { it.name == profile.name }?.state != "running") {
                 record(dir, profile, false, "Profile couldn't be started", problem.value?.details.orEmpty()); return@action
             }
@@ -504,6 +510,114 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private suspend fun record(dir: String, p: BrowserProfile, passed: Boolean, summary: String, details: String) {
         store.addCheck(dev.droidruntime.data.ExtensionCheck(dir, p.name, System.currentTimeMillis(), passed, summary, details))
         toast.tryEmit(if (passed) "Extension check passed" else "Extension check failed")
+    }
+
+    // ------------------------------------------------------------------ extension bridge
+
+    /** Extension being configured and the profile it is reached through. */
+    val bridgeTarget = MutableStateFlow<Pair<String, String>?>(null)
+    val bridgeDesc = MutableStateFlow<BridgeDescription?>(null)
+    val bridgeError = MutableStateFlow<String?>(null)
+    val reports = MutableStateFlow<List<ReportSummary>>(emptyList())
+    val openReport = MutableStateFlow<Pair<String, String>?>(null) // file name to JSON
+
+    fun openExtensionSettings(dir: String, profile: String? = null) {
+        val p = profile ?: profiles.value.firstOrNull { dir in it.extensions }?.name
+        bridgeDesc.value = null; reports.value = emptyList()
+        bridgeError.value = if (p == null) "Turn this extension on for a browser profile first (switch \"Use in …\")." else null
+        bridgeTarget.value = p?.let { dir to it }
+        if (p != null) loadBridge()
+        else viewModelScope.launch { listReports(dir) }
+    }
+
+    /** Starts the profile when needed; returns false (with an explanation set) if it can't run. */
+    private suspend fun ensureProfileRunning(name: String): Boolean {
+        // Always re-read: the cached state may be stale if the browser was closed elsewhere.
+        refreshRuntime().join()
+        if (profileRuntime.value.firstOrNull { it.name == name }?.state == "running") return true
+        val p = profiles.value.firstOrNull { it.name == name } ?: return false
+        startProfile(p).join()
+        refreshRuntime().join() // startProfile's own refresh isn't awaited
+        return profileRuntime.value.firstOrNull { it.name == name }?.state == "running"
+    }
+
+    private suspend fun callExtension(dir: String, profile: String, message: org.json.JSONObject): Any? {
+        if (!ensureProfileRunning(profile)) throw BridgeError("The browser profile \"$profile\" couldn't be started.")
+        var r = bridge.op("ext-call", profile, dir, stdin = message.toString(), timeoutMs = 90_000)
+        // The browser can exit between the check and the call; start it once more and retry.
+        if (r.stdout.isBlank() && r.message.contains("not running") && ensureProfileRunning(profile))
+            r = bridge.op("ext-call", profile, dir, stdin = message.toString(), timeoutMs = 90_000)
+        if (r.stdout.isNotBlank()) return Bridge.unwrap(r.stdout)
+        throw BridgeError(explain(r))
+    }
+
+    fun loadBridge() = action("bridge") {
+        val (dir, profile) = bridgeTarget.value ?: return@action
+        bridgeError.value = null
+        try {
+            bridgeDesc.value = Bridge.parseDescription(callExtension(dir, profile, org.json.JSONObject().put("type", "drt.describe")))
+        } catch (e: BridgeError) { bridgeError.value = e.message }
+        listReports(dir)
+    }
+
+    fun saveBridge(edits: Map<String, String>) = action("bridge-save") {
+        val (dir, profile) = bridgeTarget.value ?: return@action
+        val fields = bridgeDesc.value?.sections?.flatMap { it.fields } ?: return@action
+        val msg = Bridge.buildSet(fields, edits).getOrElse { toast.tryEmit(it.message ?: "Invalid value"); return@action }
+        applyBridge(dir, profile, msg)
+    }
+
+    fun clearSecret(key: String) = action("bridge-save") {
+        val (dir, profile) = bridgeTarget.value ?: return@action
+        applyBridge(dir, profile, org.json.JSONObject().put("type", "drt.set").put("values", org.json.JSONObject().put(key, org.json.JSONObject.NULL)))
+    }
+
+    private suspend fun applyBridge(dir: String, profile: String, msg: org.json.JSONObject) {
+        try {
+            val data = callExtension(dir, profile, msg) as? org.json.JSONObject
+            data?.optJSONObject("description")?.let { bridgeDesc.value = Bridge.parseDescription(it) }
+            toast.tryEmit(data?.optString("message").orEmpty().ifBlank { "Saved" })
+        } catch (e: BridgeError) {
+            problem.value = Problem("The extension didn't accept the change", e.message ?: "Unknown error")
+        }
+    }
+
+    fun generateReport() = action("bridge-report") {
+        val (dir, profile) = bridgeTarget.value ?: return@action
+        try {
+            callExtension(dir, profile, org.json.JSONObject().put("type", "drt.report"))
+            syncReportsNow(dir, profile)
+            toast.tryEmit("Report generated and saved on this phone")
+        } catch (e: BridgeError) { problem.value = Problem("Couldn't generate a report", e.message ?: "") }
+    }
+
+    fun syncReports() = action("bridge-report") {
+        val (dir, profile) = bridgeTarget.value ?: return@action
+        if (!ensureProfileRunning(profile)) { toast.tryEmit("The browser profile couldn't be started"); return@action }
+        syncReportsNow(dir, profile)
+    }
+
+    private suspend fun syncReportsNow(dir: String, profile: String) {
+        val r = bridge.op("report-sync", profile, dir, timeoutMs = 120_000)
+        if (!r.ok) toast.tryEmit("Couldn't copy reports: ${r.message}")
+        else r.kv()["new"]?.toIntOrNull()?.takeIf { it > 0 }?.let { toast.tryEmit("$it new report${if (it == 1) "" else "s"} saved") }
+        listReports(dir)
+    }
+
+    private suspend fun listReports(dir: String) {
+        val r = bridge.op("report-list", dir)
+        if (r.ok) reports.value = Bridge.parseReportList(r.stdout)
+    }
+
+    fun showReport(dir: String, file: String) = action("report-read") {
+        val r = bridge.op("report-read", dir, file)
+        if (r.ok) openReport.value = file to r.stdout else toast.tryEmit("Couldn't open the report: ${r.message}")
+    }
+
+    /** Writes a saved report to a document the user picked (Storage Access Framework). */
+    fun exportReport(uri: Uri, json: String) = viewModelScope.launch {
+        val ok = runCatching { ctx.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) } != null }.getOrDefault(false)
+        toast.tryEmit(if (ok) "Report exported" else "Couldn't write the file")
     }
 
     fun toggleExtension(profile: BrowserProfile, dir: String, enabled: Boolean) = viewModelScope.launch {

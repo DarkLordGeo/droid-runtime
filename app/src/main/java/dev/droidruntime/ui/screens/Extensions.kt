@@ -18,7 +18,7 @@ import dev.droidruntime.ui.*
 
 /** Extension library: install, see where each extension is used and whether it was verified, remove. */
 @Composable
-fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit) {
+fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit, onSettings: (String) -> Unit) {
     val ctx = LocalContext.current
     val exts by vm.extensions.collectAsState()
     val profiles by vm.profiles.collectAsState()
@@ -76,6 +76,9 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit) {
                 }
                 if (e.description.isNotBlank()) Text(e.description, style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3)
+                TextButton({ onSettings(e.dir) }, Modifier.heightIn(min = 48.dp)) {
+                    Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Settings & reports")
+                }
                 if (e.manifestVersion == "2") Notice("This is a Manifest V2 extension. Current Chromium no longer runs these.", Tone.Warn, Icons.Outlined.WarningAmber)
                 Spacer(Modifier.height(8.dp))
                 if (profiles.isEmpty()) Text("Create a browser profile to use this extension.", style = MaterialTheme.typography.bodySmall)

@@ -116,11 +116,30 @@ if command -v jq >/dev/null && command -v unzip >/dev/null && command -v zip >/d
   expect_out "ext-icon picks largest <=128 that exists" "^$(base64 -w0 "$HOME/.drt/extensions/dir1/i48.png")$" drt ext-icon dir1
   jq '.icons = {"48": "../../../../etc/hostname"}' "$HOME/.drt/extensions/dir1/manifest.json" > "$T/m" && mv "$T/m" "$HOME/.drt/extensions/dir1/manifest.json"
   expect_rc  "ext-icon refuses paths outside the extension" 2 drt ext-icon dir1
+  expect_rc  "ext-call needs a started profile" 2 bash -c "echo '{\"type\":\"drt.describe\"}' | bash '$DRT_SRC' ext-call nope dir1"
+  expect_rc  "ext-call rejects bad names" 2 bash -c "echo '{}' | bash '$DRT_SRC' ext-call 'a;b' dir1"
+  mkdir -p "$HOME/.drt/reports/dir1"
+  echo '{"id":"r1","kind":"manual","period":{"label":"2026-12-03 (so far)"},"generatedAt":1,"totals":{"followedInPeriod":4,"errors":1,"warnings":2}}' > "$HOME/.drt/reports/dir1/r1.json"
+  expect_line "report-list summarises reports" '^report\|r1.json\|manual\|2026-12-03 \(so far\)\|1\|4\|1\|2$' drt report-list dir1
+  expect_out "report-read returns the JSON" '"followedInPeriod":4' drt report-read dir1 r1.json
+  expect_rc  "report-read rejects path tricks" 2 drt report-read dir1 ../../x.json
+  expect_rc  "report-read unknown report" 2 drt report-read dir1 nope.json
   expect_out "ext-id is 32 chars a-p" '^[a-p]{32}$' drt ext-id dir1
   expect_out "ext-id is derived from path" "^$(printf '%s' "$(realpath "$HOME/.drt/extensions/dir1")" | sha256sum | cut -c1-32 | tr '0-9a-f' 'a-p')$" drt ext-id dir1
   expect_rc  "ext-id unknown extension" 2 drt ext-id ghost
   expect_rc  "ext-check needs a started profile" 2 drt ext-check nope dir1
   expect_rc  "ext-check rejects bad names" 2 drt ext-check 'a;b' dir1
+  [ -s "$HOME/.drt/extensions/dir1/.drt-stamp" ] && ok "install writes a change stamp" || bad "install writes a change stamp"
+  # Fake Chromium that exits at once: enough to exercise the pre-launch steps.
+  mkdir -p "$T/fakebin"; printf '#!/bin/sh\nexit 0\n' > "$T/fakebin/chromium"; chmod +x "$T/fakebin/chromium"
+  P="$HOME/.drt/profiles/sw/data/Default/Service Worker"
+  PATH="$T/fakebin:$PATH" drt browser-start sw headless 9444 dir1 - >/dev/null 2>&1
+  mkdir -p "$P"; touch "$P/marker"
+  PATH="$T/fakebin:$PATH" drt browser-start sw headless 9444 dir1 - >/dev/null 2>&1
+  [ -f "$P/marker" ] && ok "unchanged extension keeps the worker cache" || bad "unchanged extension keeps the worker cache"
+  date +%s%N > "$HOME/.drt/extensions/dir1/.drt-stamp"
+  PATH="$T/fakebin:$PATH" drt browser-start sw headless 9444 dir1 - >/dev/null 2>&1
+  [ ! -e "$P" ] && ok "updated extension clears the worker cache" || bad "updated extension clears the worker cache"
   expect_out "ext-remove" 'removed' drt ext-remove demo
   ! drt ext-list | grep -q '^ext|demo|' && ok "removed extension gone" || bad "removed extension gone"
   expect_line "other extension still listed" '^ext\|dir1\|' drt ext-list

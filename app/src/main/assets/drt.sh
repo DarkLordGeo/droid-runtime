@@ -4,11 +4,11 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=21
+DRT_VERSION=24
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
-mkdir -p "$D/bin" "$D/logs" "$D/jobs" "$D/state" "$D/profiles" "$D/extensions" "$D/uploads" "$D/pw"
+mkdir -p "$D/bin" "$D/logs" "$D/jobs" "$D/state" "$D/profiles" "$D/extensions" "$D/uploads" "$D/pw" "$D/lib" "$D/reports"
 
 die() { echo "error: $*" >&2; exit 2; }
 name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die "invalid name: '$1'"; }
@@ -338,13 +338,40 @@ browser_start() { # profile mode port exts(comma|-) url(-) [WxH@scale]
   local dir="$D/profiles/$prof"
   local pid; pid=$(readpid "$D/state/browser-$prof.pid")
   alive "$pid" && die "profile '$prof' is already running (pid $pid)"
+  # A Chromium already running on this profile's data dir (e.g. its pid file was lost) is adopted
+  # instead of failing: two Chromiums can't share a data dir anyway.
+  local orphan; orphan=$(pgrep -o -f -- "--user-data-dir=$dir/data" 2>/dev/null)
+  if alive "$orphan"; then
+    echo "$orphan" > "$D/state/browser-$prof.pid"
+    [ -f "$D/state/browser-$prof.meta" ] || echo "$mode $port" > "$D/state/browser-$prof.meta"
+    echo "pid=$orphan"; echo "adopted=1"
+    curl -s -m 2 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && echo "cdp=ok" || echo "cdp=pending"
+    return 0
+  fi
   curl -s -m 1 "http://127.0.0.1:$port/json/version" >/dev/null 2>&1 && die "port $port is already in use"
   mkdir -p "$dir/data"
+  # Chromium keeps an extension's service-worker script registered in the profile and does not
+  # always replace it when an unpacked extension's files change, so updated extensions would keep
+  # running old background code. When any loaded extension changed since this profile last
+  # started, drop the profile's service-worker cache (sites re-register theirs on next visit).
+  local stamps="" e2
+  if [ "$exts" != "-" ]; then
+    for e2 in "${E[@]}"; do stamps+="$e2=$(cat "$D/extensions/$e2/.drt-stamp" 2>/dev/null)"$'\n'; done
+  fi
+  if [ -n "$stamps" ] && [ "$stamps" != "$(cat "$dir/ext-stamps" 2>/dev/null)"$'\n' ]; then
+    # Also on the first start with recorded stamps: an older profile may already hold stale workers.
+    if [ -d "$dir/data/Default/Service Worker" ]; then
+      rm -rf "$dir/data/Default/Service Worker"
+      echo "[drt] extensions changed; cleared cached service workers" >> "$D/logs/browser-$prof.log.pre"
+    fi
+    printf '%s' "$stamps" > "$dir/ext-stamps"
+  fi
   local flags=(--user-data-dir="$dir/data" --no-first-run --no-default-browser-check --disable-dev-shm-usage --hide-crash-restore-bubble
                --password-store=basic --remote-debugging-port="$port")
   [ -n "$list" ] && flags+=(--load-extension="$list")
   local log="$D/logs/browser-$prof.log"
   echo "[drt] $(date '+%F %T') starting $prof mode=$mode port=$port" > "$log"
+  [ -f "$log.pre" ] && { cat "$log.pre" >> "$log"; rm -f "$log.pre"; }
   if [ "$mode" = headless ]; then
     flags+=(--headless=new --remote-debugging-address=127.0.0.1)
   else
@@ -455,6 +482,7 @@ ext_place() { # name srcdir
   jq -e '.manifest_version' "$root/manifest.json" >/dev/null || die "manifest.json is invalid"
   rm -rf "${D:?}/extensions/$name"; mkdir -p "$D/extensions"
   cp -r "$root" "$D/extensions/$name"
+  date +%s%N > "$D/extensions/$name/.drt-stamp"
   echo "installed $name: $(ext_field "$D/extensions/$name" name) $(ext_field "$D/extensions/$name" version)"
 }
 
@@ -541,6 +569,98 @@ ext_icon() {
   base64 -w0 "$dir/$f"
 }
 
+# ---------------------------------------------------------------- extension bridge
+# Talks to an extension's service worker through Chromium's DevTools protocol (127.0.0.1 only)
+# and calls globalThis.droidRuntimeBridge(message). The message comes from stdin so secrets
+# (e.g. an API token the user typed) never appear in arguments, logs or files.
+write_cdp_client() {
+  cat > "$D/lib/cdp-call.mjs" <<'JS'
+const [port, extId, page] = process.argv.slice(2);
+const fail = (m) => { process.stdout.write(JSON.stringify({ ok: false, error: m })); process.exit(3); };
+let input = "";
+for await (const c of process.stdin) input += c;
+let msg; try { msg = JSON.parse(input); } catch { fail("invalid request"); }
+if (!msg || typeof msg.type !== "string" || !msg.type.startsWith("drt.")) fail("only drt.* messages are allowed");
+const base = `http://127.0.0.1:${port}`;
+let ver; try { ver = await (await fetch(base + "/json/version")).json(); } catch { fail("the browser profile is not responding"); }
+const ws = new WebSocket(ver.webSocketDebuggerUrl);
+await new Promise((res) => { ws.onopen = res; ws.onerror = () => fail("could not connect to DevTools"); });
+let seq = 0; const pending = new Map();
+ws.onmessage = (e) => { const m = JSON.parse(e.data); const p = pending.get(m.id); if (!p) return; pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); };
+const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
+  const id = ++seq; pending.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+});
+const prefix = `chrome-extension://${extId}/`;
+const worker = async () => (await send("Target.getTargets")).targetInfos.find((t) => t.type === "service_worker" && t.url.startsWith(prefix));
+const timer = setTimeout(() => fail("timed out waiting for the extension"), 60000);
+let w = await worker(), tab = null;
+try {
+  // MV3 workers stop when idle; opening one of the extension's pages wakes it.
+  if (!w && page) {
+    tab = (await send("Target.createTarget", { url: prefix + page, background: true })).targetId;
+    for (let i = 0; i < 40 && !w; i++) { await new Promise((r) => setTimeout(r, 250)); w = await worker(); }
+  }
+  if (!w) fail("the extension's background worker is not running (is the extension enabled in this profile?)");
+  const { sessionId } = await send("Target.attachToTarget", { targetId: w.targetId, flatten: true });
+  const r = await send("Runtime.evaluate", {
+    expression: `globalThis.droidRuntimeBridge ? globalThis.droidRuntimeBridge(${JSON.stringify(msg)}) : ({ ok: false, error: "This extension doesn't offer DroidRuntime settings" })`,
+    awaitPromise: true, returnByValue: true,
+  }, sessionId);
+  if (r.exceptionDetails) fail("the extension raised an error: " + (r.exceptionDetails.exception?.description ?? r.exceptionDetails.text).split("\n")[0]);
+  process.stdout.write(JSON.stringify(r.result.value ?? { ok: false, error: "no response" }));
+} finally {
+  clearTimeout(timer);
+  if (tab) await send("Target.closeTarget", { targetId: tab }).catch(() => {});
+  ws.close();
+}
+process.exit(0);
+JS
+}
+
+ext_call() { # profile extdir  (JSON message on stdin)
+  name_ok "$1"; name_ok "$2"
+  local dir="$D/extensions/$2"
+  [ -f "$dir/manifest.json" ] || die "extension '$2' is not installed"
+  has node || die "Node.js is not installed. Install it on the Services screen."
+  local mode port; read -r mode port < "$D/state/browser-$1.meta" 2>/dev/null || die "profile has not been started"
+  alive "$(readpid "$D/state/browser-$1.pid")" || die "profile is not running"
+  local page; page=$(jq -r '.options_ui.page // .options_page // .action.default_popup // empty' "$dir/manifest.json")
+  [ -n "$page" ] || page=$(cd "$dir" && ls *.html 2>/dev/null | head -n1)
+  write_cdp_client
+  node "$D/lib/cdp-call.mjs" "$port" "$(ext_id "$dir")" "${page#/}"
+}
+
+report_sync() { # profile extdir : copies the extension's reports into ~/.drt/reports/<ext>/
+  name_ok "$1"; name_ok "$2"
+  local out; out=$(echo '{"type":"drt.reports"}' | ext_call "$1" "$2") || { echo "$out"; exit 1; }
+  jq -e '.ok == true' <<< "$out" >/dev/null || die "$(jq -r '.error // "the extension returned an error"' <<< "$out")"
+  local dir="$D/reports/$2" n=0 id
+  mkdir -p "$dir"
+  while IFS= read -r line; do
+    id=$(jq -r '.id' <<< "$line" | tr -cd 'A-Za-z0-9_-' | cut -c1-80)
+    [ -n "$id" ] || continue
+    [ -f "$dir/$id.json" ] && continue
+    jq . <<< "$line" > "$dir/$id.json"; n=$((n + 1))
+  done < <(jq -c '.data[]' <<< "$out")
+  echo "new=$n"
+  echo "total=$(ls "$dir"/*.json 2>/dev/null | wc -l)"
+}
+
+# report|file|kind|label|generatedAt|followedInPeriod|errors|warnings   (newest first)
+report_list() {
+  name_ok "$1"; local f
+  for f in $(ls -1 "$D/reports/$1"/*.json 2>/dev/null | sort -r); do
+    jq -r --arg f "$(basename "$f")" '"report|\($f)|\(.kind)|\(.period.label)|\(.generatedAt)|\(.totals.followedInPeriod)|\(.totals.errors)|\(.totals.warnings)"' "$f" 2>/dev/null
+  done
+  return 0
+}
+
+report_read() {
+  name_ok "$1"; [[ "$2" =~ ^[A-Za-z0-9_-]{1,80}\.json$ ]] || die "bad report name"
+  [ -f "$D/reports/$1/$2" ] || die "report not found"
+  cat "$D/reports/$1/$2"
+}
+
 ext_remove() { name_ok "$1"; rm -rf "${D:?}/extensions/$1"; echo removed; }
 
 # ---------------------------------------------------------------- playwright
@@ -601,6 +721,10 @@ case "$op" in
   ext-id) name_ok "$1"; [ -f "$D/extensions/$1/manifest.json" ] || die "extension '$1' is not installed"; ext_id "$D/extensions/$1" ;;
   ext-check) ext_check "$@" ;;
   ext-icon) ext_icon "$@" ;;
+  ext-call) ext_call "$@" ;;
+  report-sync) report_sync "$@" ;;
+  report-list) report_list "$@" ;;
+  report-read) report_read "$@" ;;
   pw-run) pw_run "$@" ;;
   *) die "unknown operation '$op'" ;;
 esac

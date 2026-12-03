@@ -32,7 +32,7 @@ enum class Tab(val label: String, val icon: ImageVector) {
 }
 
 /** Full-screen destinations opened on top of the tabs. */
-enum class Overlay { None, Setup, Extensions }
+enum class Overlay { None, Setup, Extensions, ExtensionSettings }
 
 /** Navigation callbacks shared by screens. */
 class Nav(val tab: (Tab) -> Unit, val overlay: (Overlay) -> Unit)
@@ -83,11 +83,13 @@ private fun Root(vm: AppViewModel) {
         },
     ) { pad ->
         Box(Modifier.padding(pad).consumeWindowInsets(pad)) {
-            if (overlay != Overlay.None) BackHandler { overlay = Overlay.None }
+            if (overlay != Overlay.None) BackHandler { overlay = if (overlay == Overlay.ExtensionSettings) Overlay.Extensions else Overlay.None }
             AnimatedContent(overlay to tab, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "nav") { (o, t) ->
                 when (o) {
                     Overlay.Setup -> SetupScreen(vm, onDone = { overlay = Overlay.None })
-                    Overlay.Extensions -> ExtensionsScreen(vm, onBack = { overlay = Overlay.None })
+                    Overlay.Extensions -> ExtensionsScreen(vm, onBack = { overlay = Overlay.None },
+                        onSettings = { dir -> vm.openExtensionSettings(dir); overlay = Overlay.ExtensionSettings })
+                    Overlay.ExtensionSettings -> ExtensionSettingsScreen(vm, onBack = { overlay = Overlay.Extensions })
                     Overlay.None -> when (t) {
                         Tab.Home -> HomeScreen(vm, nav)
                         Tab.Browsers -> BrowsersScreen(vm, nav)
