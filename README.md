@@ -74,7 +74,7 @@ Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:
 | Node.js, Python, PostgreSQL 18.7, Redis 8.12, Nginx install, start/stop, status and logs (psql query, `PONG`, HTTP 200) | ✅ |
 | Playwright (playwright-core 1.65.2) job over CDP, output and history in app | ✅ |
 | Dashboard: Android memory/storage, Termux CPU (1 s sampled), Termux process list | ✅ |
-| Scheduled jobs (WorkManager) | ⚠️ implemented, not observed firing (15 min minimum) |
+| Scheduled jobs (WorkManager): 15 min job ran on its own at 19:30 with the app in the background, exit 0, output recorded | ✅ |
 
 ## Known limitations
 
