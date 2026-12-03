@@ -53,6 +53,10 @@ Extensions can expose their own settings and reports to DroidRuntime (Extensions
 - Starts the browser profile if needed, and restarts it once if the extension's worker is missing or outdated (Chromium only loads extensions at startup).
 - Copies reports to `~/.drt/reports/<extension>/` in Termux, lists them, shows each one (totals, follows, problems, raw JSON) and exports them through Android's file picker.
 
+Each extension card shows one verdict: **Working / Needs attention / Problem / Paused / Not working / Not checked yet**. It comes from the extension's own `drt.status` when it reports one, and otherwise from the load check, which asks Chromium for `chrome-extension://<id>/manifest.json` (it serves this only for a loaded extension). Settings & reports opens with a health card (verdict, headline, the extension's actions such as Start daily run / Pause / Run discovery) and **Recent work**: what the extension finished, each marked succeeded or failed. Secrets are paste-and-done: one **Paste** button reads the clipboard and the extension verifies the value.
+
+**Offline:** DroidRuntime watches Android's validated-internet state. While offline, a banner shows on every screen, install buttons become "Needs internet to install", internet-only actions explain why they can't run instead of failing, and offline-capable things (starting servers, opening the browser, reports) keep working.
+
 When an extension's files change, the next start of each profile clears that profile's cached service workers. Chromium otherwise kept running the old background script after an update.
 
 ## Install
@@ -87,7 +91,7 @@ bash scripts/test-drt.sh         # helper suite: validation/injection, jobs, pro
 `bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
 `ContractTest` fails the build if Kotlin calls a helper operation that `drt.sh` doesn't define.
 
-Current results: 30/30 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 91/91 helper tests on the host (bash 5.3), and 91/91 inside Termux on the device.
+Current results: 31/31 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 91/91 helper tests on the host (bash 5.3), and 91/91 inside Termux on the device.
 
 ## Tested on hardware
 

@@ -26,7 +26,17 @@ data class BridgeField(
 }
 
 data class BridgeSection(val title: String, val fields: List<BridgeField>)
-data class BridgeDescription(val name: String, val version: String, val sections: List<BridgeSection>, val reports: Boolean)
+data class BridgeDescription(val name: String, val version: String, val sections: List<BridgeSection>, val reports: Boolean,
+                             val status: Boolean = false)
+
+data class BridgeActivity(val ts: Long, val result: String, val text: String)
+data class BridgeAction(val id: String, val label: String, val primary: Boolean)
+
+/** Health reported by the extension itself (`drt.status`). */
+data class BridgeStatus(
+    val health: String, val headline: String, val detail: String?, val updatedAt: Long, val needsNetwork: Boolean,
+    val activity: List<BridgeActivity>, val actions: List<BridgeAction>,
+)
 
 data class ReportSummary(val file: String, val kind: String, val label: String, val generatedAt: Long,
                          val followed: Int, val errors: Int, val warnings: Int)
@@ -54,6 +64,7 @@ object Bridge {
                     .filter { it.type in setOf("secret", "number", "text", "list", "bool") })
             },
             o.optBoolean("reports"),
+            o.optBoolean("status"),
         )
     }
 
@@ -88,6 +99,20 @@ object Bridge {
     }
 
     private fun fmt(d: Double) = if (d % 1.0 == 0.0) d.toLong().toString() else d.toString()
+
+    fun parseStatus(data: Any?): BridgeStatus {
+        val o = data as? JSONObject ?: throw BridgeError("The extension didn't report its status")
+        val act = o.optJSONArray("activity") ?: JSONArray()
+        val acts = o.optJSONArray("actions") ?: JSONArray()
+        return BridgeStatus(
+            o.optString("health").takeIf { it in setOf("ok", "warning", "error", "idle") } ?: "idle",
+            o.optString("headline"), o.optString("detail").ifBlank { null }.takeUnless { o.isNull("detail") },
+            o.optLong("updatedAt"), o.optBoolean("needsNetwork"),
+            List(act.length()) { act.getJSONObject(it).let { a -> BridgeActivity(a.optLong("ts"), a.optString("result"), a.optString("text")) } },
+            List(acts.length()) { acts.getJSONObject(it).let { a -> BridgeAction(a.getString("id"), a.optString("label", a.getString("id")), a.optBoolean("primary")) } }
+                .filter { Regex("^[a-z][a-z0-9_-]{0,30}$").matches(it.id) },
+        )
+    }
 
     fun parseReportList(stdout: String): List<ReportSummary> = stdout.lines().filter { it.startsWith("report|") }.mapNotNull {
         val f = it.split('|')

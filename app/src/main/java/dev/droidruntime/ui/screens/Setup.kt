@@ -63,6 +63,7 @@ fun SetupScreen(vm: AppViewModel, onDone: () -> Unit) {
                 !t.versionCompatible -> "Termux ${t.versionName} is too old. Version 0.109 or newer is required."
                 else -> "Termux ${t.versionName} with RUN_COMMAND support detected."
             }) {
+            if (!t.versionCompatible && !vm.online.collectAsState().value) Text("Downloading Termux needs the internet.", style = MaterialTheme.typography.bodySmall, color = Tone.Warn.color())
             if (!t.versionCompatible) SecondaryButton("Get Termux", Icons.Outlined.Download) { openUrl("https://github.com/termux/termux-app/releases/latest") }
         }
         Step(2, "Open Termux once", if (connected) StepState.Done else StepState.Todo,

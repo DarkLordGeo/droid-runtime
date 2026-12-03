@@ -92,6 +92,7 @@ private fun BrowserSetup(vm: AppViewModel, onCreate: () -> Unit) {
     val profiles by vm.profiles.collectAsState()
     val runtime by vm.profileRuntime.collectAsState()
     val chromium = rememberInstalled(vm, Recipes.chromium)
+    val online by vm.online.collectAsState()
     val verifiedMap by vm.verified.collectAsState()
     // Only a real `chromium --version` run counts as verified, not the package being present.
     val version = verifiedMap["chromium"].orEmpty().takeIf { it.isNotBlank() && !it.startsWith("verification failed") }.orEmpty()
@@ -104,7 +105,7 @@ private fun BrowserSetup(vm: AppViewModel, onCreate: () -> Unit) {
     val archOk = arch.isEmpty() || arch in Recipes.chromium.archs
     val freeMb = (storage?.availBytes ?: Long.MAX_VALUE) / 1_048_576
     val storageOk = freeMb > Recipes.chromium.approxSizeMb + 300
-    val prereqOk = conn is Connection.Ok && archOk && storageOk
+    val prereqOk = conn is Connection.Ok && archOk && storageOk && (online || chromium)
     val first = profiles.firstOrNull()
     val firstRunning = first != null && runtime.any { it.name == first.name && it.state == "running" }
 
@@ -116,6 +117,7 @@ private fun BrowserSetup(vm: AppViewModel, onCreate: () -> Unit) {
             when {
                 conn !is Connection.Ok -> "Waiting for the Termux connection."
                 !archOk -> "Chromium isn't available for this device's processor ($arch)."
+                !online && !chromium -> "No internet connection. Chromium is downloaded, so connect to Wi-Fi or mobile data."
                 !storageOk -> "Needs about ${Recipes.chromium.approxSizeMb + 300} MB free; $freeMb MB available. Free up space and come back."
                 else -> "Termux connected · ${arch.ifEmpty { "processor" }} supported · ${freeMb / 1024} GB free"
             })
@@ -269,17 +271,21 @@ private fun ProfileCard(vm: AppViewModel, p: BrowserProfile, rt: ProfileRuntime?
     if (confirmDelete) ConfirmDialog("Delete \"${p.name}\"?",
         "This permanently deletes the profile's logins, cookies, history and settings. It can't be undone.",
         "Delete", { vm.deleteProfile(p.name) }, { confirmDelete = false })
-    if (openUrl) UrlDialog(p.name, onOpen = { vm.openInProfile(p, it) }, onDismiss = { openUrl = false })
+    if (openUrl) UrlDialog(p.name, vm.online.collectAsState().value, onOpen = { vm.openInProfile(p, it) }, onDismiss = { openUrl = false })
 }
 
 @Composable
-private fun UrlDialog(profile: String, onOpen: (String) -> Unit, onDismiss: () -> Unit) {
+private fun UrlDialog(profile: String, online: Boolean, onOpen: (String) -> Unit, onDismiss: () -> Unit) {
     var url by remember { mutableStateOf("") }
     val full = if (url.isNotBlank() && !url.contains("://") && !url.startsWith("about:")) "https://${url.trim()}" else url.trim()
     val valid = AppViewModel.URL.matches(full)
     AlertDialog(onDismiss, title = { Text("Open a page in $profile") },
-        text = { OutlinedTextField(url, { url = it }, label = { Text("Address") }, placeholder = { Text("example.com") }, singleLine = true,
-            isError = url.isNotBlank() && !valid, supportingText = { if (url.isNotBlank() && !valid) Text("Enter a web address like example.com") }) },
+        text = { Column {
+            OutlinedTextField(url, { url = it }, label = { Text("Address") }, placeholder = { Text("example.com") }, singleLine = true,
+                isError = url.isNotBlank() && !valid, supportingText = { if (url.isNotBlank() && !valid) Text("Enter a web address like example.com") })
+            if (!online) Text("You're offline: web pages won't load until you reconnect (chrome:// pages still work).",
+                style = MaterialTheme.typography.bodySmall, color = Tone.Warn.color())
+        } },
         confirmButton = { TextButton({ onOpen(full); onDismiss() }, enabled = valid) { Text("Open") } },
         dismissButton = { TextButton(onDismiss) { Text("Cancel") } })
 }

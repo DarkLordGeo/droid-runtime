@@ -4,6 +4,7 @@
     <!-- Lets DroidRuntime send commands to Termux's RunCommandService. Dangerous: granted at runtime. -->
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <queries>
         <package android:name="com.termux" />

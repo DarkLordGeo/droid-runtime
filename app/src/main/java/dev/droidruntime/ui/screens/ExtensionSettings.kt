@@ -22,6 +22,7 @@ import dev.droidruntime.ui.*
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlinx.coroutines.launch
 
 private fun stamp(t: Long) = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(t))
 
@@ -38,6 +39,9 @@ fun ExtensionSettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val profiles by vm.profiles.collectAsState()
     val openReport by vm.openReport.collectAsState()
     val node = rememberInstalled(vm, Recipes.nodejs)
+    val statuses by vm.extensionStatus.collectAsState()
+    val statusErrors by vm.extensionStatusError.collectAsState()
+    val online by vm.online.collectAsState()
     val dir = target?.first
     val ext = exts?.firstOrNull { it.dir == dir }
     // Edited values only; untouched fields are not sent.
@@ -72,7 +76,13 @@ fun ExtensionSettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
             LinearProgressIndicator(Modifier.fillMaxWidth()); Spacer(Modifier.height(6.dp))
             Text("Opening the profile and asking the extension for its settings…", style = MaterialTheme.typography.bodySmall)
         }
-        error?.let { Notice(it, Tone.Bad, Icons.Outlined.ErrorOutline) { if (target != null) TextButton({ vm.loadBridge() }) { Text("Try again") } } }
+        if (dir != null && (desc?.status == true || error != null)) {
+            ExtensionHealthCard(
+                statuses[dir], error ?: statusErrors[dir], loading || "status-$dir" in busy, online, now,
+                onRefresh = { if (desc == null) vm.loadBridge() else target?.let { vm.loadStatus(it.first, it.second) } },
+                onAction = { vm.runExtensionAction(it) }, actionBusy = "bridge-action" in busy,
+            )
+        } else error?.let { Notice(it, Tone.Bad, Icons.Outlined.ErrorOutline) { if (target != null) TextButton({ vm.loadBridge() }) { Text("Try again") } } }
 
         desc?.sections?.forEach { section ->
             SectionHeader(section.title)
@@ -118,34 +128,7 @@ fun ExtensionSettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
 @Composable
 private fun FieldEditor(vm: AppViewModel, f: BridgeField, edits: MutableMap<String, String>, saving: Boolean) {
     when (f.type) {
-        "secret" -> {
-            var value by remember(f) { mutableStateOf("") }
-            Text(f.label, style = MaterialTheme.typography.titleSmall)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusPill(if (f.isSet) Label("Set", Tone.Good) else Label("Not set", Tone.Warn))
-                Spacer(Modifier.width(8.dp))
-                Text(f.status.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-            }
-            f.help?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            Spacer(Modifier.height(6.dp))
-            OutlinedTextField(value, { value = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text(if (f.isSet) "Replace ${f.label.lowercase()}" else f.label) },
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false))
-            Text("Sent straight to the extension; DroidRuntime doesn't store or log it.", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrimaryButton("Save ${f.label.lowercase()}", Icons.Outlined.Key, enabled = value.isNotBlank() && !saving) {
-                    vm.saveBridge(mapOf(f.key to value)); value = ""
-                }
-                if (f.isSet) {
-                    var confirm by remember { mutableStateOf(false) }
-                    TextButton({ confirm = true }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
-                    if (confirm) ConfirmDialog("Remove ${f.label.lowercase()}?", "The extension forgets it and stops anything that needs it.",
-                        "Remove", { vm.clearSecret(f.key) }, { confirm = false })
-                }
-            }
-        }
+        "secret" -> SecretEditor(vm, f, saving)
         "bool" -> Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(f.label, style = MaterialTheme.typography.bodyLarge)
@@ -216,4 +199,53 @@ private fun ReportDialog(vm: AppViewModel, file: String, json: String, now: Long
         }
     }, confirmButton = { TextButton(onDismiss) { Text("Close") } },
         dismissButton = { TextButton({ exporter.launch(file) }) { Text("Export…") } })
+}
+
+/**
+ * Paste-and-done: one button reads the clipboard and sends the value straight to the extension,
+ * which checks it (e.g. with GitHub). Typing is only a fallback.
+ */
+@Composable
+private fun SecretEditor(vm: AppViewModel, f: BridgeField, saving: Boolean) {
+    val clipboard = androidx.compose.ui.platform.LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var typing by remember(f) { mutableStateOf(false) }
+    var value by remember(f) { mutableStateOf("") }
+    var confirm by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(f.label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        StatusPill(if (f.isSet) Label("Saved", Tone.Good) else Label("Not set", Tone.Warn))
+    }
+    if (f.isSet) f.status?.let {
+        Text(it.substringBefore(" (scopes"), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+    }
+    Spacer(Modifier.height(10.dp))
+    if (saving) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Checking…", style = MaterialTheme.typography.bodySmall); return }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PrimaryButton(if (f.isSet) "Paste new ${f.label.lowercase()}" else "Paste ${f.label.lowercase()}", Icons.Outlined.ContentPaste) {
+            scope.launch {
+                val text = clipboard.getClipEntry()?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+                if (text.isNullOrBlank()) note = "The clipboard is empty. Copy the ${f.label.lowercase()} first."
+                else { note = null; vm.saveBridge(mapOf(f.key to text)) }
+            }
+        }
+        if (f.isSet) TextButton({ confirm = true }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+    }
+    note?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Tone.Warn.color(), modifier = Modifier.padding(top = 4.dp)) }
+    if (!vm.online.collectAsState().value) Text("Offline: it can't be checked until you're back online.", style = MaterialTheme.typography.bodySmall,
+        color = Tone.Warn.color(), modifier = Modifier.padding(top = 4.dp))
+    if (!typing) TextButton({ typing = true }) { Text("Type it instead") }
+    else {
+        OutlinedTextField(value, { value = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text(f.label) },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false))
+        Row {
+            TextButton({ vm.saveBridge(mapOf(f.key to value)); value = ""; typing = false }, enabled = value.isNotBlank()) { Text("Save") }
+            TextButton({ value = ""; typing = false }) { Text("Cancel") }
+        }
+    }
+    f.help?.let { Expandable("What ${f.label.lowercase()} do I need?") { Text(it, style = MaterialTheme.typography.bodySmall) } }
+    if (confirm) ConfirmDialog("Remove ${f.label.lowercase()}?", "The extension forgets it and stops anything that needs it.",
+        "Remove", { vm.clearSecret(f.key) }, { confirm = false })
 }

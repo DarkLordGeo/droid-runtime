@@ -99,7 +99,30 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     val connected get() = connection.value is Connection.Ok
 
+    /** True when Android reports a validated internet connection. Termux shares the phone's network. */
+    val online = MutableStateFlow(true)
+    private val netCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(n: android.net.Network, c: android.net.NetworkCapabilities) {
+            online.value = c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        override fun onLost(n: android.net.Network) { online.value = false }
+    }
+
+    /** Stops an action that needs the internet, with an explanation instead of a confusing failure. */
+    private fun requireOnline(what: String): Boolean {
+        if (online.value) return true
+        problem.value = Problem("No internet connection", "$what needs the internet. Connect to Wi-Fi or mobile data and try again.")
+        return false
+    }
+
+    override fun onCleared() {
+        runCatching { ctx.getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) }
+    }
+
     init {
+        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        online.value = cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        runCatching { cm.registerDefaultNetworkCallback(netCallback) }
         refreshDetection(); connect()
         // Re-register schedules so WorkManager carries the current job tags (used for "next run").
         viewModelScope.launch { store.jobs.first().forEach { JobWorker.sync(ctx, it) } }
@@ -212,6 +235,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     fun install(recipe: Recipe) = viewModelScope.launch {
         if (!connected) { toast.tryEmit("Connect to Termux first"); return@launch }
+        if (!requireOnline("Installing ${recipe.name}")) return@launch
         val arch = sys.value?.arch ?: bridge.op("info").kv()["arch"].orEmpty()
         if (arch.isNotEmpty() && arch !in recipe.archs) {
             setTask(Task(recipe.installJobId, "Install ${recipe.name}", TaskState.Failed,
@@ -482,7 +506,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         // A service worker may take a moment to register right after startup.
         if (r.ok && r.kv()["targets"] == "0") { kotlinx.coroutines.delay(3000); r = bridge.op("ext-check", profile.name, dir, timeoutMs = 30_000) }
         // Enabled while the profile was already running: Chromium only loads extensions at startup.
-        if (r.ok && running && r.kv()["targets"] == "0" && r.kv()["worker"] != "yes") {
+        if (r.ok && running && r.kv()["loaded"] != "yes" && r.kv()["targets"] == "0" && r.kv()["worker"] != "yes") {
             bridge.op("browser-stop", profile.name, timeoutMs = 30_000)
             startProfile(profiles.value.first { it.name == profile.name }).join()
             restarted = true
@@ -496,9 +520,10 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         val title = kv["page_title"].orEmpty()
         val pageOk = page.isEmpty() || (title.isNotBlank() && !title.startsWith("chrome-extension://"))
         val targets = kv["targets"]?.toIntOrNull() ?: 0
-        val loaded = worker || targets > 0 || (page.isNotEmpty() && pageOk)
+        val loaded = kv["loaded"] == "yes" || worker || targets > 0 || (page.isNotEmpty() && pageOk)
         val parts = buildList {
-            add(if (worker) "background worker running" else "no background worker")
+            if (kv["loaded"] == "yes") add("loaded in Chromium")
+            if (worker) add("background worker running")
             if (page.isNotEmpty()) add(if (pageOk) "page \"$page\" opened (\"$title\")" else "page \"$page\" did not render")
         }
         val passed = loaded && pageOk
@@ -541,7 +566,13 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         return profileRuntime.value.firstOrNull { it.name == name }?.state == "running"
     }
 
-    private suspend fun callExtension(dir: String, profile: String, message: org.json.JSONObject): Any? {
+    /** [mayRestart] false = read-only background refresh: never start or restart a browser. */
+    private suspend fun callExtension(dir: String, profile: String, message: org.json.JSONObject, mayRestart: Boolean = true): Any? {
+        if (!mayRestart) {
+            val r = bridge.op("ext-call", profile, dir, stdin = message.toString(), timeoutMs = 60_000)
+            if (r.stdout.isNotBlank()) return Bridge.unwrap(r.stdout)
+            throw BridgeError(explain(r))
+        }
         if (!ensureProfileRunning(profile)) throw BridgeError("The browser profile \"$profile\" couldn't be started.")
         var r = bridge.op("ext-call", profile, dir, stdin = message.toString(), timeoutMs = 90_000)
         // The browser can exit between the check and the call; start it once more and retry.
@@ -564,6 +595,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         bridgeError.value = null
         try {
             bridgeDesc.value = Bridge.parseDescription(callExtension(dir, profile, org.json.JSONObject().put("type", "drt.describe")))
+            if (bridgeDesc.value?.status == true) loadStatus(dir, profile).join()
         } catch (e: BridgeError) { bridgeError.value = e.message }
         listReports(dir)
     }
@@ -571,6 +603,8 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun saveBridge(edits: Map<String, String>) = action("bridge-save") {
         val (dir, profile) = bridgeTarget.value ?: return@action
         val fields = bridgeDesc.value?.sections?.flatMap { it.fields } ?: return@action
+        // Secrets are usually checked with an online service (e.g. GitHub verifies the token).
+        if (edits.keys.any { k -> fields.firstOrNull { it.key == k }?.type == "secret" } && !requireOnline("Checking the ${fields.first { it.type == "secret" }.label.lowercase()}")) return@action
         val msg = Bridge.buildSet(fields, edits).getOrElse { toast.tryEmit(it.message ?: "Invalid value"); return@action }
         applyBridge(dir, profile, msg)
     }
@@ -585,8 +619,49 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
             val data = callExtension(dir, profile, msg) as? org.json.JSONObject
             data?.optJSONObject("description")?.let { bridgeDesc.value = Bridge.parseDescription(it) }
             toast.tryEmit(data?.optString("message").orEmpty().ifBlank { "Saved" })
+            if (bridgeDesc.value?.status == true) loadStatus(dir, profile).join()
         } catch (e: BridgeError) {
             problem.value = Problem("The extension didn't accept the change", e.message ?: "Unknown error")
+        }
+    }
+
+    /** Extension dir -> last status it reported (shown as the health widget). */
+    val extensionStatus = MutableStateFlow<Map<String, BridgeStatus>>(emptyMap())
+    val extensionStatusError = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    fun loadStatus(dir: String, profile: String, mayRestart: Boolean = true) = action("status-$dir") {
+        try {
+            val st = Bridge.parseStatus(callExtension(dir, profile, org.json.JSONObject().put("type", "drt.status"), mayRestart))
+            extensionStatus.update { it + (dir to st) }
+            extensionStatusError.update { it - dir }
+        } catch (e: BridgeError) {
+            val m = e.message.orEmpty()
+            // Extensions without a background worker or without the bridge simply don't report
+            // status; that's not a failure, so fall back to the load check instead.
+            val unsupported = UNSUPPORTED.any { m.contains(it) }
+            extensionStatus.update { it - dir }
+            extensionStatusError.update { if (unsupported || !mayRestart) it - dir else it + (dir to m.ifBlank { "Unknown error" }) }
+        }
+    }
+
+    fun runExtensionAction(id: String) = action("bridge-action") {
+        val (dir, profile) = bridgeTarget.value ?: return@action
+        val label = extensionStatus.value[dir]?.actions?.firstOrNull { it.id == id }?.label ?: "This action"
+        if ((id == "start" || id == "discover") && !requireOnline("\"$label\"")) return@action
+        try {
+            val data = callExtension(dir, profile, org.json.JSONObject().put("type", "drt.action").put("id", id)) as? org.json.JSONObject
+            toast.tryEmit(data?.optString("message").orEmpty().ifBlank { "Done" })
+        } catch (e: BridgeError) { problem.value = Problem("The extension couldn't do that", e.message ?: "") }
+        loadStatus(dir, profile).join()
+    }
+
+    /** Refreshes the status of extensions in profiles that are already running (never starts a browser). */
+    fun refreshExtensionStatuses() = viewModelScope.launch {
+        refreshRuntime().join()
+        val running = profileRuntime.value.filter { it.state == "running" }.map { it.name }.toSet()
+        for (e in extensions.value.orEmpty()) {
+            val p = profiles.value.firstOrNull { e.dir in it.extensions && it.name in running } ?: continue
+            loadStatus(e.dir, p.name, mayRestart = false).join()
         }
     }
 
@@ -713,5 +788,6 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     companion object {
         val NAME = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
         val URL = Regex("^(https?://|chrome://|about:)\\S{0,2000}$")
+        private val UNSUPPORTED = listOf("background worker is not running", "doesn't offer DroidRuntime settings", "no response", "Unknown message")
     }
 }

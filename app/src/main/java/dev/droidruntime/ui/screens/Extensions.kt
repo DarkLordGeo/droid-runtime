@@ -3,6 +3,7 @@ package dev.droidruntime.ui.screens
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -25,6 +26,8 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit, onSettings: (String) 
     val checks by vm.checks.collectAsState()
     val busy by vm.busy.collectAsState()
     val icons by vm.extensionIcons.collectAsState()
+    val statuses by vm.extensionStatus.collectAsState()
+    LaunchedEffect(exts?.size, profiles) { vm.refreshExtensionStatuses() }
     val baseReady = rememberInstalled(vm, Recipes.base)
     var fromDir by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf<Extension?>(null) }
@@ -74,6 +77,18 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit, onSettings: (String) 
                     }
                     IconButton({ confirmRemove = e }) { Icon(Icons.Outlined.Delete, "Remove ${e.name}") }
                 }
+                val lastCheck = checks.filter { it.extension == e.dir && profiles.any { p -> p.name == it.profile && e.dir in p.extensions } }.maxByOrNull { it.checkedAt }
+                val lv = libraryVerdict(statuses[e.dir], lastCheck)
+                Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp).clickable { onSettings(e.dir) }, verticalAlignment = Alignment.CenterVertically) {
+                    val (v, line) = lv ?: (Verdict("Not checked yet", Tone.Neutral, Icons.Outlined.HelpOutline) to "Tap Check to confirm it loads.")
+                    Icon(v.icon, null, tint = v.tone.color(), modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(v.label, style = MaterialTheme.typography.titleSmall, color = v.tone.color())
+                        Text(line, style = MaterialTheme.typography.bodySmall, maxLines = 2, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    (statuses[e.dir]?.updatedAt ?: lastCheck?.checkedAt)?.let { Text(relativeTime(it, now), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
                 if (e.description.isNotBlank()) Text(e.description, style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3)
                 TextButton({ onSettings(e.dir) }, Modifier.heightIn(min = 48.dp)) {
@@ -89,13 +104,10 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: () -> Unit, onSettings: (String) 
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Use in ${p.name}", style = MaterialTheme.typography.bodyLarge)
-                            if (on && check != null) Text((if (check.passed) "Verified working" else "Check failed") + " · ${relativeTime(check.checkedAt, now)}",
-                                style = MaterialTheme.typography.bodySmall, color = (if (check.passed) Tone.Good else Tone.Bad).color())
                         }
                         if (on) TextButton({ vm.checkExtension(p, e.dir) }, enabled = !checking) { Text(if (checking) "Checking…" else "Check") }
                         Switch(on, { vm.toggleExtension(p, e.dir, it) })
                     }
-                    if (on && check != null && !check.passed) CheckResult(vm, check, now)
                 }
             }
         }

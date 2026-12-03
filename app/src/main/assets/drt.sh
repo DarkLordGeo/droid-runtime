@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=25
+DRT_VERSION=26
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -536,6 +536,17 @@ ext_check() { # profile extdir
   local n; n=$(jq --arg p "chrome-extension://$id/" '[.[] | select(.url | startswith($p))] | length' <<< "$list")
   echo "targets=$n"
   echo "worker=$(jq -r --arg p "chrome-extension://$id/" '[.[] | select((.type == "service_worker" or .type == "background_page") and (.url | startswith($p)))] | if length > 0 then "yes" else "no" end' <<< "$list")"
+  # Universal "is it loaded" test, also for extensions with no worker or pages (content scripts
+  # only): Chromium serves chrome-extension://<id>/manifest.json only for a loaded extension and
+  # shows chrome-error:// otherwise.
+  local mt murl
+  mt=$(curl -s -m 5 -X PUT "$base/json/new?chrome-extension://$id/manifest.json" | jq -r '.id // empty' 2>/dev/null)
+  if [ -n "$mt" ]; then
+    sleep 1.5
+    murl=$(curl -s -m 5 "$base/json/list" | jq -r --arg i "$mt" '.[] | select(.id == $i) | .url' 2>/dev/null)
+    curl -s -m 5 "$base/json/close/$mt" >/dev/null
+  fi
+  [[ "${murl:-}" == "chrome-extension://$id/"* ]] && echo "loaded=yes" || echo "loaded=no"
   # Pick a page to render: options page, action popup, or the first HTML file in the package root.
   local page; page=$(jq -r '.options_ui.page // .options_page // .action.default_popup // .browser_action.default_popup // empty' "$dir/manifest.json")
   [ -n "$page" ] || page=$(cd "$dir" && ls *.html 2>/dev/null | head -n1)

@@ -82,7 +82,10 @@ private fun Root(vm: AppViewModel) {
             }
         },
     ) { pad ->
-        Box(Modifier.padding(pad).consumeWindowInsets(pad)) {
+        val online by vm.online.collectAsState()
+        Column(Modifier.padding(pad).consumeWindowInsets(pad)) {
+        androidx.compose.animation.AnimatedVisibility(!online) { dev.droidruntime.ui.OfflineBanner() }
+        Box(Modifier.weight(1f)) {
             if (overlay != Overlay.None) BackHandler { overlay = if (overlay == Overlay.ExtensionSettings) Overlay.Extensions else Overlay.None }
             AnimatedContent(overlay to tab, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "nav") { (o, t) ->
                 when (o) {
@@ -99,6 +102,7 @@ private fun Root(vm: AppViewModel) {
                     }
                 }
             }
+        }
         }
     }
     logView?.let { LogDialog(it) { vm.closeLog() } }

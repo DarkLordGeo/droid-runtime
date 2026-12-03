@@ -60,6 +60,7 @@ fun RecipeControls(vm: AppViewModel, r: Recipe, installLabel: String = "Install"
     val task = recipeTask(vm, r)
     val running = task?.state == TaskState.Running
     val conn by vm.connection.collectAsState()
+    val online by vm.online.collectAsState()
     var confirmRemove by remember { mutableStateOf(false) }
     task?.let {
         TaskProgress(it, onLog = { vm.logView.value = LogView(it.title, it.log) },
@@ -67,7 +68,10 @@ fun RecipeControls(vm: AppViewModel, r: Recipe, installLabel: String = "Install"
         Spacer(Modifier.height(8.dp))
     }
     if (!running) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!installed) PrimaryButton("$installLabel (~${r.approxSizeMb} MB)", Icons.Outlined.Download, enabled = conn is Connection.Ok) { vm.install(r) }
+        if (!installed) {
+            if (online) PrimaryButton("$installLabel (~${r.approxSizeMb} MB)", Icons.Outlined.Download, enabled = conn is Connection.Ok) { vm.install(r) }
+            else PrimaryButton("Needs internet to install", Icons.Outlined.WifiOff, enabled = false) {}
+        }
         else if (showRemove && r.uninstallPackages.isNotEmpty()) TextButton({ confirmRemove = true }) { Text("Remove…") }
     }
     if (confirmRemove) ConfirmDialog("Remove ${r.name}?", "This uninstalls ${r.name} from Termux. Your browser profiles, extensions and jobs are kept.",

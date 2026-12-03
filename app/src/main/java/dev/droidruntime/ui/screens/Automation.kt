@@ -48,6 +48,9 @@ fun AutomationScreen(vm: AppViewModel) {
     ScreenScaffold("Automation", "Scripts and browser tasks, on demand or on a schedule", actions = {
         FilledTonalButton(newJob, Modifier.heightIn(min = 48.dp)) { Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New job") }
     }) {
+        if (!vm.online.collectAsState().value && jobs.isNotEmpty())
+            Notice("You're offline. Jobs that use the internet (web pages, downloads, APIs) will fail until you reconnect; scheduled runs still start.",
+                Tone.Warn, Icons.Outlined.WifiOff)
         if (jobs.isEmpty()) EmptyState(Icons.Outlined.Schedule, "No jobs yet",
             "Run a shell script or a browser task now, or schedule it to repeat.") { PrimaryButton("Create a job", Icons.Outlined.Add, onClick = newJob) }
 

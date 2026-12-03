@@ -54,4 +54,14 @@ class BridgeTest {
         assertEquals(1, r.size)
         assertEquals("daily", r[0].kind); assertEquals(12, r[0].followed); assertEquals(3, r[0].warnings)
     }
+
+    @Test fun `status parses health, activity and safe actions`() {
+        val st = Bridge.parseStatus(Bridge.unwrap("""{"ok":true,"data":{"health":"error","headline":"Stopped after an error","detail":"boom","updatedAt":5,"needsNetwork":true,
+          "activity":[{"ts":4,"result":"ok","text":"Followed @a"},{"ts":3,"result":"fail","text":"Discovery failed"}],
+          "actions":[{"id":"start","label":"Start","primary":true},{"id":"rm -rf","label":"bad"}]}}"""))
+        assertEquals("error", st.health); assertEquals("boom", st.detail); assertTrue(st.needsNetwork)
+        assertEquals(listOf("ok", "fail"), st.activity.map { it.result })
+        assertEquals(listOf("start"), st.actions.map { it.id }) // ids are validated
+        assertEquals("idle", Bridge.parseStatus(org.json.JSONObject("""{"health":"weird"}""")).health)
+    }
 }
