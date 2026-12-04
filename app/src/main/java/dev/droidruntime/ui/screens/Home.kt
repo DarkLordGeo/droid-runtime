@@ -65,8 +65,8 @@ fun HomeScreen(vm: AppViewModel, nav: Nav) {
         if (ready.ready) when {
             !chromiumInstalled -> NextStep("Set up a browser", "Install Chromium and create your first browser profile. It takes a few minutes.",
                 "Set up browser") { nav.tab(Tab.Browsers) }
-            profiles.isEmpty() -> NextStep("Create a browser profile", "A profile keeps its own logins, history and extensions.",
-                "Create profile") { nav.tab(Tab.Browsers) }
+            profiles.isEmpty() -> NextStep("Finish setting up your browser", "One more tap and your browser is ready.",
+                "Open Browser") { nav.tab(Tab.Browsers) }
             else -> {}
         }
 
@@ -107,8 +107,8 @@ fun HomeScreen(vm: AppViewModel, nav: Nav) {
                 Text("Nothing is running right now.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             activeTasks.forEach { InfoRow(Icons.Outlined.Downloading, it.title, it.detail.ifBlank { "Working…" }) { StatusPill(Label("In progress", Tone.Info), pulse = true) } }
             runningProfiles.forEach { p ->
-                InfoRow(null, "Browser · ${p.name}", profileModeText(p.visible), logo = "chromium") {
-                    if (p.visible) TextButton({ vm.openX11() }) { Text("Show") } else StatusPill(Label("Running", Tone.Good))
+                InfoRow(null, if (p == vm.defaultProfile(profiles)) "Browser" else "Browser · ${p.name}", profileModeText(p.visible), logo = "chromium") {
+                    if (p.visible) TextButton({ vm.openBrowser(p) }) { Text("Show") } else StatusPill(Label("Running", Tone.Good))
                 }
             }
             runningServices.forEach { s -> InfoRow(null, serviceName(s.id), serviceAddress(s.id), logo = s.id) { StatusPill(Label("Running", Tone.Good)) } }
@@ -119,17 +119,17 @@ fun HomeScreen(vm: AppViewModel, nav: Nav) {
         if (ready.ready) {
             SectionHeader("Quick actions")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val first = profiles.firstOrNull()
-                if (chromiumInstalled && first != null) {
-                    val isRunning = runtime.any { it.name == first.name && it.state == "running" }
-                    FilledTonalButton({ if (isRunning && first.visible) vm.openX11() else if (!isRunning) vm.startProfile(first) else nav.tab(Tab.Browsers) },
-                        Modifier.heightIn(min = 48.dp)) {
+                val main = vm.defaultProfile(profiles)
+                if (chromiumInstalled && main != null) {
+                    val rt = runtime.firstOrNull { it.name == main.name }
+                    val ready = rt?.state == "running" && rt.cdp
+                    FilledTonalButton({
+                        // Ready: show it. Otherwise start it and let the Browser screen show Starting → Ready.
+                        if (ready) vm.openBrowser(main) else { nav.tab(Tab.Browsers); if (rt?.state != "running") vm.startProfile(main, showWindow = false, dialog = false) }
+                    }, Modifier.heightIn(min = 48.dp)) {
                         Icon(Icons.Outlined.OpenInBrowser, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
-                        Text(if (isRunning) "Show ${first.name}" else "Open ${first.name}")
+                        Text(if (ready) "Open browser" else "Start browser")
                     }
-                }
-                FilledTonalButton({ nav.tab(Tab.Browsers) }, Modifier.heightIn(min = 48.dp)) {
-                    Icon(Icons.Outlined.Language, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Browsers")
                 }
                 FilledTonalButton({ nav.tab(Tab.Automation) }, Modifier.heightIn(min = 48.dp)) {
                     Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("New job")

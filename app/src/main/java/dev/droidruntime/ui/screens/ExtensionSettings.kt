@@ -26,64 +26,119 @@ import kotlinx.coroutines.launch
 
 private fun stamp(t: Long) = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(t))
 
-/** Settings exposed by an extension through the DroidRuntime bridge, plus its saved reports. */
+/**
+ * Extension details: status and actions first, then recent activity, settings, reports, where
+ * it's turned on, permissions, and an Advanced section for IDs, logs and removal.
+ */
 @Composable
 fun ExtensionSettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val target by vm.bridgeTarget.collectAsState()
     val desc by vm.bridgeDesc.collectAsState()
     val error by vm.bridgeError.collectAsState()
+    val needBrowser by vm.detailsNeedBrowser.collectAsState()
     val reports by vm.reports.collectAsState()
     val busy by vm.busy.collectAsState()
     val exts by vm.extensions.collectAsState()
     val icons by vm.extensionIcons.collectAsState()
+    val ids by vm.extensionIds.collectAsState()
     val profiles by vm.profiles.collectAsState()
+    val runtime by vm.profileRuntime.collectAsState()
+    val checks by vm.checks.collectAsState()
     val openReport by vm.openReport.collectAsState()
-    val node = rememberInstalled(vm, Recipes.nodejs)
     val statuses by vm.extensionStatus.collectAsState()
     val statusErrors by vm.extensionStatusError.collectAsState()
     val online by vm.online.collectAsState()
     val dir = target?.first
     val ext = exts?.firstOrNull { it.dir == dir }
-    // Edited values only; untouched fields are not sent.
+    val profile = profiles.firstOrNull { it.name == target?.second }
     val edits = remember(desc) { mutableStateMapOf<String, String>() }
     val loading = "bridge" in busy
     val saving = "bridge-save" in busy
+    var confirmRemove by remember { mutableStateOf(false) }
     val now = System.currentTimeMillis()
+    if (dir == null) { ScreenScaffold("Extension", onBack = onBack) { Text("This extension isn't available.") }; return }
 
-    ScreenScaffold(ext?.name ?: "Extension settings", "Settings and reports provided by the extension", onBack = onBack) {
+    val enabled = profile != null && dir in profile.extensions
+    val check = checks.filter { it.extension == dir && it.profile == profile?.name }.maxByOrNull { it.checkedAt }
+    val status = statuses[dir]
+    val sum = extensionSummary(enabled, status, statusErrors[dir] ?: error, check)
+    val acting = "ext-action-$dir" in busy || (profile != null && "check-$dir-${profile.name}" in busy)
+
+    ScreenScaffold(ext?.name ?: dir, onBack = onBack) {
+        // ---- header: what it is and how it's doing
+        Row(verticalAlignment = Alignment.Top) {
+            ExtensionLogo(icons[dir], ext?.name.orEmpty(), 56.dp)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                if (!ext?.description.isNullOrBlank()) Text(ext!!.description, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         AppCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ExtensionLogo(dir?.let { icons[it] }, ext?.name.orEmpty())
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(ext?.name ?: dir.orEmpty(), style = MaterialTheme.typography.titleMedium)
-                    Text("Version ${desc?.version ?: ext?.version.orEmpty()}" + (target?.second?.let { " · via profile $it" } ?: ""),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                IconButton({ vm.loadBridge() }, enabled = !loading && target != null) { Icon(Icons.Outlined.Refresh, "Reload settings") }
+            StatusLine(if (acting) "Working on it…" else sum.label, if (acting) Tone.Info else sum.tone, emphasized = true)
+            val line = when {
+                needBrowser -> "Start the browser to see live status and settings."
+                status != null -> if (status.headline.equals(sum.label, true)) status.detail else status.headline
+                else -> sum.reason
             }
-            val usable = profiles.filter { dir != null && dir in it.extensions }
-            if (usable.size > 1) {
-                Spacer(Modifier.height(8.dp))
-                Text("Profile", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    usable.forEach { p -> FilterChip(target?.second == p.name, { vm.openExtensionSettings(dir!!, p.name) }, label = { Text(p.name) }) }
+            line?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp)) }
+            status?.detail?.takeIf { line == status.headline }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp))
+            }
+            if (status?.needsNetwork == true && !online) Text("You're offline, so it can't reach the internet right now. It continues when you reconnect.",
+                style = MaterialTheme.typography.bodySmall, color = Tone.Warn.color(), modifier = Modifier.padding(top = 6.dp))
+            if (loading) { Spacer(Modifier.height(10.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            Spacer(Modifier.height(12.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    needBrowser && profile != null -> PrimaryButton("Start browser", enabled = "profile-${profile.name}" !in busy) {
+                        vm.startProfile(profile, showWindow = false, dialog = false); vm.toast.tryEmit("Starting the browser…")
+                    }
+                    !enabled && profile != null -> PrimaryButton("Turn on") { vm.toggleExtension(profile, dir, true) }
+                    status != null -> status.actions.sortedByDescending { it.primary }.forEachIndexed { i, a ->
+                        if (i == 0) PrimaryButton(a.label, enabled = !acting) { vm.runExtensionAction(a.id) }
+                        else SecondaryButton(a.label, enabled = !acting) { vm.runExtensionAction(a.id) }
+                    }
+                    profile != null -> SecondaryButton(if (check == null) "Check that it works" else "Check again", enabled = !acting) { vm.checkExtension(profile, dir) }
                 }
+            }
+            status?.updatedAt?.takeIf { it > 0 }?.let {
+                Text("Updated ${relativeTime(it, now)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp))
             }
         }
-        if (!node) Notice("Reading an extension's settings needs Node.js in Termux. Install it on the Services screen.", Tone.Warn, Icons.Outlined.WarningAmber)
-        if (loading) AppCard {
-            LinearProgressIndicator(Modifier.fillMaxWidth()); Spacer(Modifier.height(6.dp))
-            Text("Opening the profile and asking the extension for its settings…", style = MaterialTheme.typography.bodySmall)
+        if (needBrowser) LaunchedEffect(runtime) {
+            // As soon as the browser is up, load live status and settings (read-only).
+            if (runtime.any { it.name == profile?.name && it.state == "running" && it.cdp }) vm.loadBridge()
         }
-        if (dir != null && (desc?.status == true || error != null)) {
-            ExtensionHealthCard(
-                statuses[dir], error ?: statusErrors[dir], loading || "status-$dir" in busy, online, now,
-                onRefresh = { if (desc == null) vm.loadBridge() else target?.let { vm.loadStatus(it.first, it.second) } },
-                onAction = { vm.runExtensionAction(it) }, actionBusy = "bridge-action" in busy,
-            )
-        } else error?.let { Notice(it, Tone.Bad, Icons.Outlined.ErrorOutline) { if (target != null) TextButton({ vm.loadBridge() }) { Text("Try again") } } }
+        if (needBrowser) PollWhileResumed(2000) { vm.refreshRuntime() }
 
+        // ---- recent activity
+        status?.let { st ->
+            SectionHeader("Recent activity")
+            AppCard {
+                if (st.activity.isEmpty()) Text("Nothing done yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else {
+                    val ok = st.activity.count { it.result == "ok" }; val fail = st.activity.count { it.result == "fail" }
+                    Text("$ok succeeded · $fail failed", style = MaterialTheme.typography.labelLarge,
+                        color = if (fail > 0) Tone.Bad.color() else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                var all by remember { mutableStateOf(false) }
+                (if (all) st.activity else st.activity.take(5)).forEach { a ->
+                    val (icon, tone) = when (a.result) { "ok" -> Icons.Outlined.CheckCircle to Tone.Good; "fail" -> Icons.Outlined.Cancel to Tone.Bad; else -> Icons.Outlined.Info to Tone.Info }
+                    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.Top) {
+                        Icon(icon, a.result, tint = tone.color(), modifier = Modifier.size(18.dp).padding(top = 1.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(a.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 3)
+                        Spacer(Modifier.width(8.dp))
+                        Text(relativeTime(a.ts, now), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (st.activity.size > 5) TextButton({ all = !all }) { Text(if (all) "Show less" else "Show all ${st.activity.size}") }
+            }
+        }
+
+        // ---- configuration
         desc?.sections?.forEach { section ->
             SectionHeader(section.title)
             AppCard {
@@ -95,34 +150,86 @@ fun ExtensionSettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
         }
         if (desc != null) {
             val nonSecret = edits.filterKeys { k -> desc!!.sections.flatMap { it.fields }.firstOrNull { it.key == k }?.type != "secret" }
-            PrimaryButton(if (saving) "Saving…" else "Save settings", Icons.Outlined.Save, enabled = nonSecret.isNotEmpty() && !saving,
+            if (nonSecret.isNotEmpty() || saving) PrimaryButton(if (saving) "Saving…" else "Save changes", Icons.Outlined.Save, enabled = !saving,
                 modifier = Modifier.fillMaxWidth()) { vm.saveBridge(nonSecret) }
-            Text("Changes are validated by the extension itself, so it may adjust values to its allowed ranges.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
+        // ---- reports
         if (desc?.reports == true || reports.isNotEmpty()) {
             SectionHeader("Reports") {
-                TextButton({ vm.syncReports() }, enabled = "bridge-report" !in busy && target != null) { Text("Refresh") }
+                if ("bridge-report" in busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else if (desc?.reports == true) TextButton({ vm.generateReport() }) { Text("New report") }
             }
             AppCard {
-                Text("Reports are written by the extension (one per day automatically, or on demand) and copied to this phone in Termux at ~/.drt/reports/${dir.orEmpty()}.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(8.dp))
-                if ("bridge-report" in busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                else SecondaryButton("Generate report now", Icons.Outlined.Summarize, enabled = target != null) { vm.generateReport() }
-                if (reports.isEmpty()) Text("No reports saved yet.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
-                reports.forEach { r ->
-                    InfoRow(Icons.Outlined.Description, if (r.kind == "daily") "Daily report · ${r.label}" else "Report · ${r.label}",
-                        "${stamp(r.generatedAt)} · ${r.followed} follows" + (if (r.errors > 0) " · ${r.errors} errors" else "") + (if (r.warnings > 0) " · ${r.warnings} warnings" else ""),
-                        onClick = { vm.showReport(dir!!, r.file) }) {
-                        StatusPill(if (r.errors > 0) Label("Errors", Tone.Bad) else Label("OK", Tone.Good))
-                    }
+                if (reports.isEmpty()) Text("No reports yet. One is saved each day automatically.", style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                reports.take(10).forEach { r ->
+                    InfoRow(Icons.Outlined.Description, if (r.kind == "daily") r.label else "${r.label} (on demand)",
+                        "${r.followed} follows" + (if (r.errors > 0) " · ${r.errors} errors" else ""), onClick = { vm.showReport(dir, r.file) })
                 }
+                if (reports.isNotEmpty() && desc?.reports == true) TextButton({ vm.syncReports() }, enabled = "bridge-report" !in busy) { Text("Check for new reports") }
+            }
+        }
+
+        // ---- where it's on
+        SectionHeader("Use in browser")
+        AppCard {
+            if (profiles.isEmpty()) Text("Set up the browser first.", style = MaterialTheme.typography.bodyMedium)
+            profiles.forEach { p ->
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (profiles.size == 1) "Turned on" else p.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                    Switch(dir in p.extensions, { vm.toggleExtension(p, dir, it) })
+                }
+            }
+            if (profiles.any { p -> runtime.any { it.name == p.name && it.state == "running" } })
+                Text("Changes take effect the next time the browser starts.", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        // ---- permissions
+        SectionHeader("Permissions")
+        AppCard {
+            val perms = ext?.permissions.orEmpty().map(::permissionText).distinct()
+            if (perms.isEmpty()) Text("No special permissions.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            perms.forEach { Row(Modifier.padding(vertical = 3.dp)) {
+                Icon(Icons.Outlined.Shield, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(10.dp)); Text(it, style = MaterialTheme.typography.bodyMedium)
+            } }
+        }
+
+        // ---- advanced
+        Disclosure("Advanced") {
+            AppCard {
+                KeyValue("Version", ext?.version.orEmpty())
+                KeyValue("Manifest", "V${ext?.manifestVersion.orEmpty()}")
+                ids[dir]?.let { KeyValue("Extension ID", it) }
+                KeyValue("Folder", "~/.drt/extensions/$dir")
+                profile?.let { KeyValue("Profile", it.name) }
+                if (ext?.manifestVersion == "2") Text("Manifest V2 extensions no longer run in current Chromium.", style = MaterialTheme.typography.bodySmall, color = Tone.Warn.color())
+                check?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text("Last check · ${relativeTime(it.checkedAt, now)}", style = MaterialTheme.typography.labelLarge)
+                    Text(it.summary, style = MaterialTheme.typography.bodySmall)
+                }
+                (statusErrors[dir] ?: error)?.let { Text("Last error: $it", style = MaterialTheme.typography.bodySmall, color = Tone.Bad.color()) }
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    check?.takeIf { it.details.isNotBlank() }?.let { c ->
+                        SecondaryButton("Check details") { vm.logView.value = LogView("Extension check · ${c.extension}", c.summary + "\n\n" + c.details) }
+                    }
+                    profile?.let { SecondaryButton("Browser log") { vm.showBrowserLog(it.name) } }
+                    if (enabled) SecondaryButton("Reload extension", enabled = !loading) { vm.loadBridge(mayRestart = true) }
+                }
+                if (enabled) Text("Reload restarts the browser so it picks up a changed or stuck extension.", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                TextButton({ confirmRemove = true }) { Text("Remove extension", color = MaterialTheme.colorScheme.error) }
             }
         }
     }
     openReport?.let { (file, json) -> ReportDialog(vm, file, json, now) { vm.openReport.value = null } }
+    if (confirmRemove) ConfirmDialog("Remove ${ext?.name ?: dir}?", "It's removed from DroidRuntime and turned off in every profile. Data it stored inside the browser stays.",
+        "Remove", { vm.removeExtension(dir); onBack() }, { confirmRemove = false })
 }
 
 @Composable
@@ -213,13 +320,10 @@ private fun SecretEditor(vm: AppViewModel, f: BridgeField, saving: Boolean) {
     var value by remember(f) { mutableStateOf("") }
     var confirm by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(f.label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-        StatusPill(if (f.isSet) Label("Saved", Tone.Good) else Label("Not set", Tone.Warn))
-    }
-    if (f.isSet) f.status?.let {
-        Text(it.substringBefore(" (scopes"), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
-    }
+    Text(f.label, style = MaterialTheme.typography.titleSmall)
+    Text(if (f.isSet) f.status?.substringBefore(" (scopes") ?: "Saved" else "Not set yet",
+        style = MaterialTheme.typography.bodyMedium, color = if (f.isSet) MaterialTheme.colorScheme.onSurface else Tone.Warn.color(),
+        modifier = Modifier.padding(top = 2.dp))
     Spacer(Modifier.height(10.dp))
     if (saving) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Checking…", style = MaterialTheme.typography.bodySmall); return }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

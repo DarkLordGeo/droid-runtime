@@ -4,7 +4,7 @@
 # This is the ONLY entry point the app executes through Termux's RUN_COMMAND.
 # Every operation is predefined below and every argument is validated, so UI
 # input is never interpolated into a shell command line.
-DRT_VERSION=26
+DRT_VERSION=27
 set -u
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 D="$HOME/.drt"
@@ -456,11 +456,14 @@ ext_field() { # dir field
   v=${v//|//}; v=${v//$'\n'/ }; printf '%s\n' "${v:0:200}"
 }
 
-ext_list() { # ext|dir|name|version|manifest_version|description
-  local d
+ext_list() { # ext|dir|name|version|manifest_version|description|permissions(comma-separated)
+  local d perms
   for d in "$D"/extensions/*/; do
     [ -f "$d/manifest.json" ] || continue
-    echo "ext|$(basename "$d")|$(ext_field "$d" name)|$(ext_field "$d" version)|$(ext_field "$d" manifest_version)|$(ext_field "$d" description)"
+    # API permissions, host permissions and content-script matches: what the extension can touch.
+    perms=$(jq -r '[(.permissions // [])[], (.host_permissions // [])[], ((.content_scripts // [])[] | (.matches // [])[])]
+                   | map(select(type == "string")) | unique | join(",")' "$d/manifest.json" 2>/dev/null | tr -d '|\n' | cut -c1-1000)
+    echo "ext|$(basename "$d")|$(ext_field "$d" name)|$(ext_field "$d" version)|$(ext_field "$d" manifest_version)|$(ext_field "$d" description)|$perms"
   done
 }
 

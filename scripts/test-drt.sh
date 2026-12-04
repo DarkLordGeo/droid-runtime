@@ -100,14 +100,17 @@ if command -v jq >/dev/null && command -v unzip >/dev/null && command -v zip >/d
   printf '%s' "${b64:0:$half}" | drt ext-upload chunk demo >/dev/null
   printf '%s' "${b64:$half}" | drt ext-upload chunk demo >/dev/null
   expect_out "chunked upload installs" 'installed demo: Localized Name 2.1' drt ext-upload finish demo
-  expect_line "ext-list resolves i18n, escapes |" '^ext\|demo\|Localized Name\|2.1\|3\|d/e$' drt ext-list
+  expect_line "ext-list resolves i18n, escapes |" '^ext\|demo\|Localized Name\|2.1\|3\|d/e\|$' drt ext-list
   printf 'not base64!!' | drt ext-upload chunk bad >/dev/null 2>&1
   expect_rc  "corrupt upload rejected" 2 drt ext-upload finish bad
   mkdir -p "$X/nomanifest"; (cd "$X" && zip -qr nm.zip nomanifest)
   drt ext-upload begin nm >/dev/null; base64 -w0 "$X/nm.zip" | drt ext-upload chunk nm >/dev/null
   expect_rc  "zip without manifest rejected" 2 drt ext-upload finish nm
   mkdir -p "$HOME/unpacked"; cp "$X/pkg/manifest.json" "$HOME/unpacked/"
+  jq '.permissions = ["storage", "alarms"] | .host_permissions = ["https://api.github.com/*"] | .content_scripts = [{"matches": ["<all_urls>"], "js": ["c.js"]}]' \
+    "$HOME/unpacked/manifest.json" > "$T/m2" && mv "$T/m2" "$HOME/unpacked/manifest.json"
   expect_out "install unpacked dir from home" 'installed dir1' drt ext-install-dir dir1 "$HOME/unpacked"
+  expect_line "ext-list lists permissions" '^ext\|dir1\|.*\|<all_urls>,alarms,https://api.github.com/\*,storage$' drt ext-list
   expect_rc  "unpacked dir outside allowed roots rejected" 2 drt ext-install-dir dir2 /etc
   expect_rc  "symlink escape rejected" 2 bash -c "ln -s /etc '$HOME/link' && bash '$DRT_SRC' ext-install-dir dir3 '$HOME/link'"
   expect_rc  "browser-start with missing extension rejected" 2 bash -c "PATH=\"$T/fakebin:\$PATH\" bash '$DRT_SRC' browser-start p2 headless 9333 ghost -"
@@ -131,7 +134,8 @@ if command -v jq >/dev/null && command -v unzip >/dev/null && command -v zip >/d
   expect_rc  "ext-check rejects bad names" 2 drt ext-check 'a;b' dir1
   [ -s "$HOME/.drt/extensions/dir1/.drt-stamp" ] && ok "install writes a change stamp" || bad "install writes a change stamp"
   # Fake Chromium that exits at once: enough to exercise the pre-launch steps.
-  mkdir -p "$T/fakebin"; printf '#!/bin/sh\nexit 0\n' > "$T/fakebin/chromium"; chmod +x "$T/fakebin/chromium"
+  # Both names: drt prefers chromium-browser, which a real install provides.
+  mkdir -p "$T/fakebin"; for b in chromium chromium-browser; do printf '#!/bin/sh\nexit 0\n' > "$T/fakebin/$b"; chmod +x "$T/fakebin/$b"; done
   P="$HOME/.drt/profiles/sw/data/Default/Service Worker"
   PATH="$T/fakebin:$PATH" drt browser-start sw headless 9444 dir1 - >/dev/null 2>&1
   mkdir -p "$P"; touch "$P/marker"

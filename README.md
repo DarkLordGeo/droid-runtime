@@ -47,13 +47,17 @@ Window-mode profiles render through **Termux:X11** (a native X server app). Droi
 
 ## Extension settings and reports
 
-Extensions can expose their own settings and reports to DroidRuntime (Extensions → **Settings & reports**). An extension opts in by defining `globalThis.droidRuntimeBridge(message)` in its service worker and answering `drt.describe`, `drt.set`, `drt.report` and `drt.reports` (format documented in `engine/Bridge.kt`). DroidRuntime:
+Extensions can expose their own settings and reports to DroidRuntime (tap an extension to open its details). An extension opts in by defining `globalThis.droidRuntimeBridge(message)` in its service worker and answering `drt.describe`, `drt.set`, `drt.report` and `drt.reports` (format documented in `engine/Bridge.kt`). DroidRuntime:
 
 - Builds the form from the extension's schema: numbers with allowed ranges, lists, switches, and **secrets**. Secrets are write-only and masked: the app shows only whether one is set; a new value is sent to the extension once on stdin and is never stored, logged or put in command arguments.
-- Starts the browser profile if needed, and restarts it once if the extension's worker is missing or outdated (Chromium only loads extensions at startup).
+- Never starts or restarts Chromium just to show status or settings: opening details and refreshing are read-only. If the browser isn't running, details offer **Start browser**; a stuck or changed extension is reloaded only through **Advanced → Reload extension**, which says it restarts the browser.
 - Copies reports to `~/.drt/reports/<extension>/` in Termux, lists them, shows each one (totals, follows, problems, raw JSON) and exports them through Android's file picker.
 
-Each extension card shows one verdict: **Working / Needs attention / Problem / Paused / Not working / Not checked yet**. It comes from the extension's own `drt.status` when it reports one, and otherwise from the load check, which asks Chromium for `chrome-extension://<id>/manifest.json` (it serves this only for a loaded extension). Settings & reports opens with a health card (verdict, headline, the extension's actions such as Start daily run / Pause / Run discovery) and **Recent work**: what the extension finished, each marked succeeded or failed. Secrets are paste-and-done: one **Paste** button reads the clipboard and the extension verifies the value.
+**Browser tab.** One card shows the browser's state in plain words: *Setting up your browser…* (with the real step, e.g. step 2 of 4), *Starting browser…*, *Ready* → **Open browser**, *Not running* → **Start browser**, or a short failure with a recovery button and **Technical details**. Starting runs in the background without opening a window; the window opens only on **Open browser**. Profiles, debugging port, process, logs and installation checks are under **Profiles** and **Advanced & diagnostics**.
+
+**Extensions list.** Each card has the name, one line of description, one status (**Working / Paused / Needs attention / Not working / Not checked / Off**) and one main button (Turn on, Check, Start, Open). Status comes from the extension's own `drt.status` when it reports one, otherwise from the load check, which asks Chromium for `chrome-extension://<id>/manifest.json` (served only for a loaded extension).
+
+**Extension details**, top to bottom: status with the extension's own actions (e.g. Start daily run / Pause / Run discovery), **Recent activity** (succeeded/failed count and list), settings (secrets are paste-and-done), **Reports**, **Use in browser**, **Permissions** in plain words, and **Advanced** (version, extension ID, folder, last check details, browser log, Reload extension, Remove).
 
 **Offline:** DroidRuntime watches Android's validated-internet state. While offline, a banner shows on every screen, install buttons become "Needs internet to install", internet-only actions explain why they can't run instead of failing, and offline-capable things (starting servers, opening the browser, reports) keep working.
 
@@ -88,7 +92,7 @@ bash scripts/test-drt.sh         # helper suite: validation/injection, jobs, pro
 
 `scripts/test-drt.sh` uses an isolated temporary `HOME`. It also runs inside Termux on a device:
 `adb push scripts/test-drt.sh app/src/main/assets/drt.sh /data/local/tmp/` and then run
-`bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
+`TMPDIR=$PREFIX/tmp bash /data/local/tmp/test-drt.sh /data/local/tmp/drt.sh` (via `run-as com.termux` on the GitHub debug build).
 `ContractTest` fails the build if Kotlin calls a helper operation that `drt.sh` doesn't define.
 
 Current results: 31/31 JVM tests (including `PresentationTest` for readiness, status labels, error explanations and defaults), 91/91 helper tests on the host (bash 5.3), and 91/91 inside Termux on the device.
@@ -114,6 +118,7 @@ Device: arm64 phone, Android 16 (SDK 36), Termux 0.118.3 (GitHub build), Termux:
 | **GitHub Network Builder** (local MV3 extension): installed through the app, check passed (service worker `background.js` running, `dashboard.html` rendered as "GitHub Network Builder"). Extension ID computed by the app matched Chromium's; dashboard confirmed visually in window mode. Its own suite: build ✓, `tsc` ✓, 7/7 tests ✓. No token entered and no follows performed. | ✅ |
 | **Touch in the browser window** (on device, real taps): link tap navigates, one-finger scroll, address bar and in-page text field typed with the soft keyboard (wikipedia.org → search "termux"), ◀/▶/⟳/URL/+Tab keys, tab switching, Exit back to DroidRuntime and Show again, landscape rotation reflow and tap, keyboard-open reflow; history and cookies kept across stop/start | ✅ |
 | **Extension settings bridge** (GitHub Network Builder 1.1.0): settings form loaded from the extension, daily limit 25→10 saved and confirmed in the extension's own storage, invalid token rejected with the extension's message, report generated, copied to the phone and opened in the viewer; typed value not found in any Termux file or app log | ✅ |
+| **Simplified UI** (on device): Browser card Ready → Stop → *Not running* → Start (no window opened, *Starting browser…* then *Ready*); extensions list one status per card; details screen sections; Pause from details → *Paused*, still *Paused* after a browser stop/start; opening details and refreshing status left the running Chromium process (same PID, up 1 day) untouched | ✅ |
 | Dashboard: Android memory/storage, Termux CPU (1 s sampled), Termux process list | ✅ |
 | Scheduled jobs (WorkManager): 15 min job ran on its own at 19:30 with the app in the background, exit 0, output recorded | ✅ |
 

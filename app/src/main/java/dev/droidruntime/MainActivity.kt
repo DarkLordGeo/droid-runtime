@@ -25,7 +25,7 @@ import dev.droidruntime.ui.screens.*
 
 enum class Tab(val label: String, val icon: ImageVector) {
     Home("Home", Icons.Outlined.Home),
-    Browsers("Browsers", Icons.Outlined.Language),
+    Browsers("Browser", Icons.Outlined.Language),
     Automation("Automation", Icons.Outlined.Schedule),
     Services("Services", Icons.Outlined.Dns),
     Settings("Settings", Icons.Outlined.Settings),
@@ -91,7 +91,7 @@ private fun Root(vm: AppViewModel) {
                 when (o) {
                     Overlay.Setup -> SetupScreen(vm, onDone = { overlay = Overlay.None })
                     Overlay.Extensions -> ExtensionsScreen(vm, onBack = { overlay = Overlay.None },
-                        onSettings = { dir -> vm.openExtensionSettings(dir); overlay = Overlay.ExtensionSettings })
+                        onDetails = { dir -> vm.openExtensionSettings(dir); overlay = Overlay.ExtensionSettings })
                     Overlay.ExtensionSettings -> ExtensionSettingsScreen(vm, onBack = { overlay = Overlay.Extensions })
                     Overlay.None -> when (t) {
                         Tab.Home -> HomeScreen(vm, nav)

@@ -28,47 +28,151 @@ import dev.droidruntime.ui.*
 
 @Composable
 fun BrowsersScreen(vm: AppViewModel, nav: Nav) {
+    val ctx = LocalContext.current
     val profiles by vm.profiles.collectAsState()
     val runtime by vm.profileRuntime.collectAsState()
     val conn by vm.connection.collectAsState()
+    val t by vm.termux.collectAsState()
+    val online by vm.online.collectAsState()
+    val busy by vm.busy.collectAsState()
+    val tasks by vm.tasks.collectAsState()
+    val failures by vm.startFailures.collectAsState()
+    val setupError by vm.browserSetupError.collectAsState()
+    val exts by vm.extensions.collectAsState()
+    val statuses by vm.extensionStatus.collectAsState()
+    val statusErrors by vm.extensionStatusError.collectAsState()
+    val checks by vm.checks.collectAsState()
     val chromium = rememberInstalled(vm, Recipes.chromium)
+    val windowPkg = rememberInstalled(vm, Recipes.x11)
     var creating by remember { mutableStateOf(false) }
     var configuring by remember { mutableStateOf<String?>(null) }
     var extensionsFor by remember { mutableStateOf<String?>(null) }
-    PollWhileResumed(4000) { vm.refreshRuntime() }
 
-    ScreenScaffold("Browsers", "Chromium profiles, each with its own logins and extensions", actions = {
-        if (chromium) TextButton({ nav.overlay(Overlay.Extensions) }, Modifier.heightIn(min = 48.dp)) {
-            Icon(Icons.Outlined.Extension, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Extensions")
-        }
-    }) {
-        if (conn !is Connection.Ok) {
-            Notice("Connect to Termux first. Browsers run inside Termux.", Tone.Warn, Icons.Outlined.LinkOff) {
-                TextButton({ nav.overlay(Overlay.Setup) }) { Text("Open setup") }
+    val main = vm.defaultProfile(profiles)
+    val rt = runtime.firstOrNull { it.name == main?.name }
+    val setupTask = listOf(Recipes.base, Recipes.chromium, Recipes.x11).mapNotNull { tasks[it.installJobId] }.firstOrNull { it.state == TaskState.Running }
+    val hero = browserHero(
+        conn is Connection.Ok, online, chromium, t.x11AppInstalled, windowPkg, main != null,
+        rt?.state, rt?.cdp == true, main != null && "profile-${main.name}" in busy,
+        "browser-setup" in busy || setupTask != null, setupStepText(setupTask?.detail), setupError,
+        main?.let { failures[it.name]?.message },
+    )
+    // Poll quickly while something is changing, so "Ready" shows as soon as the browser answers.
+    val changing = hero.phase == BrowserPhase.Starting || hero.phase == BrowserPhase.SettingUp
+    PollWhileResumed(if (changing) 1500 else 5000) { vm.refreshRuntime() }
+    LaunchedEffect(conn) { if (conn is Connection.Ok) { vm.refreshExtensions().join(); vm.refreshExtensionStatuses() } }
+
+    ScreenScaffold("Browser") {
+        // ---- the one thing this screen is about
+        AppCard {
+            val tone = when (hero.phase) {
+                BrowserPhase.Ready -> Tone.Good
+                BrowserPhase.Starting, BrowserPhase.SettingUp -> Tone.Info
+                BrowserPhase.SetupFailed, BrowserPhase.StartFailed, BrowserPhase.Crashed -> Tone.Bad
+                BrowserPhase.NeedsWindowApp, BrowserPhase.NotConnected -> Tone.Warn
+                else -> Tone.Neutral
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BrandLogo("chromium", size = 48.dp)
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(hero.title, style = MaterialTheme.typography.titleLarge, color = if (tone == Tone.Neutral) MaterialTheme.colorScheme.onSurface else tone.color())
+                    Text(hero.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (hero.phase == BrowserPhase.SettingUp || hero.phase == BrowserPhase.Starting) {
+                Spacer(Modifier.height(14.dp))
+                // Determinate only when the install engine reports real steps.
+                if (setupTask != null && setupTask.steps > 0) {
+                    LinearProgressIndicator(progress = { setupTask.step.toFloat() / setupTask.steps }, Modifier.fillMaxWidth(), drawStopIndicator = {})
+                    Text("Step ${setupTask.step} of ${setupTask.steps}", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                } else LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            hero.action?.let { label ->
+                Spacer(Modifier.height(16.dp))
+                PrimaryButton(label, modifier = Modifier.fillMaxWidth()) {
+                    when (hero.phase) {
+                        BrowserPhase.NotConnected -> nav.overlay(Overlay.Setup)
+                        BrowserPhase.NeedsSetup, BrowserPhase.SetupFailed -> vm.setUpBrowser()
+                        BrowserPhase.NeedsWindowApp -> runCatching {
+                            ctx.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/termux/termux-x11/releases/tag/nightly".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                        BrowserPhase.Ready -> main?.let { vm.openBrowser(it) }
+                        else -> main?.let { vm.startProfile(it, showWindow = false, dialog = false) }
+                    }
+                }
+            }
+            when (hero.phase) {
+                BrowserPhase.Ready -> TextButton({ main?.let { vm.stopProfile(it.name) } }, Modifier.align(Alignment.CenterHorizontally)) { Text("Stop browser") }
+                BrowserPhase.SetupFailed -> setupTask ?: listOf(Recipes.chromium, Recipes.x11).mapNotNull { tasks[it.installJobId] }.firstOrNull { it.log.isNotBlank() }?.let { task ->
+                    TextButton({ vm.logView.value = LogView(task.title, task.log) }, Modifier.align(Alignment.CenterHorizontally)) { Text("Technical details") }
+                }
+                BrowserPhase.StartFailed -> main?.let { failures[it.name] }?.takeIf { it.details.isNotBlank() }?.let { f ->
+                    TextButton({ vm.logView.value = LogView(f.title, f.details) }, Modifier.align(Alignment.CenterHorizontally)) { Text("Technical details") }
+                }
+                else -> {}
             }
         }
-        if (!chromium || profiles.isEmpty()) BrowserSetup(vm, onCreate = { creating = true })
 
+        // ---- extensions, one line
+        if (chromium && main != null) {
+            val list = exts.orEmpty()
+            val needAttention = list.count { e ->
+                val sum = extensionSummary(e.dir in main.extensions, statuses[e.dir], statusErrors[e.dir],
+                    checks.filter { it.extension == e.dir && it.profile == main.name }.maxByOrNull { it.checkedAt })
+                sum.label == "Needs attention" || sum.label == "Not working"
+            }
+            AppCard(onClick = { nav.overlay(Overlay.Extensions) }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBadge(Icons.Outlined.Extension)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Extensions", style = MaterialTheme.typography.titleMedium)
+                        Text(when {
+                            exts == null -> "Loading…"
+                            list.isEmpty() -> "None yet. Add one to customise your browser."
+                            needAttention > 0 -> "${list.size} installed · $needAttention need${if (needAttention == 1) "s" else ""} attention"
+                            else -> "${list.size} installed"
+                        }, style = MaterialTheme.typography.bodyMedium,
+                            color = if (needAttention > 0) Tone.Warn.color() else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+
+        if (hero.phase == BrowserPhase.Ready && main?.visible == true) WindowHelp()
+
+        // ---- everything else, collapsed
         if (chromium && profiles.isNotEmpty()) {
-            SectionHeader("Profiles") {
-                TextButton({ creating = true }) { Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("New profile") }
+            Disclosure("Profiles", "Separate browsers with their own logins and extensions") {
+                profiles.forEach { p ->
+                    ProfileCard(vm, p, runtime.firstOrNull { it.name == p.name },
+                        onConfigure = { configuring = p.name }, onExtensions = { extensionsFor = p.name })
+                }
+                TextButton({ creating = true }) { Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Add another profile") }
             }
-            profiles.forEach { p ->
-                ProfileCard(vm, p, runtime.firstOrNull { it.name == p.name },
-                    onConfigure = { configuring = p.name }, onExtensions = { extensionsFor = p.name })
-            }
-            WindowSupport(vm)
         }
-
-        if (chromium) AppCard {
-            InfoRow(null, "Chromium", installedVersion(vm, Recipes.chromium).ifBlank { "Installed" }, logo = "chromium")
-            Expandable("Browser engine details") {
-                KeyValue("Installed", installedVersion(vm, Recipes.chromium))
+        if (chromium) Disclosure("Advanced & diagnostics") {
+            AppCard {
+                KeyValue("Browser", installedVersion(vm, Recipes.chromium).ifBlank { "Chromium (version not checked yet)" })
                 KeyValue("Source", "Termux x11-repo package (native ARM64 build)")
+                main?.let {
+                    KeyValue("Default profile", "${it.name} · ${if (it.visible) "window" else "background"}")
+                    KeyValue("Debugging port", "127.0.0.1:${it.port}")
+                    rt?.takeIf { r -> r.state == "running" }?.let { r -> KeyValue("Process", "pid ${r.pid} · DevTools ${if (r.cdp) "responding" else "not responding"}") }
+                }
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val busy by vm.busy.collectAsState()
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SecondaryButton("Check installation", Icons.Outlined.Verified, enabled = "verify-chromium" !in busy) { vm.verify(Recipes.chromium) }
+                    main?.let { SecondaryButton("Browser log", Icons.AutoMirrored.Outlined.Article) { vm.showBrowserLog(it.name) } }
+                }
+                main?.let { failures[it.name] }?.let { f ->
+                    Spacer(Modifier.height(8.dp))
+                    Text("Last start problem", style = MaterialTheme.typography.labelLarge)
+                    Text(f.message, style = MaterialTheme.typography.bodySmall)
+                    if (f.details.isNotBlank()) LogText(f.details, maxLines = 12)
                 }
                 Spacer(Modifier.height(8.dp))
                 RecipeControls(vm, Recipes.chromium)
@@ -80,135 +184,23 @@ fun BrowsersScreen(vm: AppViewModel, nav: Nav) {
     extensionsFor?.let { n -> profiles.firstOrNull { it.name == n }?.let { ProfileExtensionsDialog(vm, it, nav) { extensionsFor = null } } }
 }
 
-// ---------------------------------------------------------------- guided setup
-
-private enum class StepStatus { Done, Current, Pending, Blocked }
-
+/** How to use the browser window (Termux:X11 control bar), collapsed by default. */
 @Composable
-private fun BrowserSetup(vm: AppViewModel, onCreate: () -> Unit) {
-    val conn by vm.connection.collectAsState()
-    val sys by vm.sys.collectAsState()
-    val storage by vm.storage.collectAsState()
-    val profiles by vm.profiles.collectAsState()
-    val runtime by vm.profileRuntime.collectAsState()
-    val chromium = rememberInstalled(vm, Recipes.chromium)
-    val online by vm.online.collectAsState()
-    val verifiedMap by vm.verified.collectAsState()
-    // Only a real `chromium --version` run counts as verified, not the package being present.
-    val version = verifiedMap["chromium"].orEmpty().takeIf { it.isNotBlank() && !it.startsWith("verification failed") }.orEmpty()
-    val verifyFailed = verifiedMap["chromium"].orEmpty().startsWith("verification failed")
-    val task = recipeTask(vm, Recipes.chromium)
-    LaunchedEffect(conn) { if (conn is Connection.Ok && vm.sys.value == null) vm.refreshSys() }
-    LaunchedEffect(chromium) { if (chromium && verifiedMap["chromium"] == null) vm.verify(Recipes.chromium) }
-
-    val arch = sys?.arch.orEmpty()
-    val archOk = arch.isEmpty() || arch in Recipes.chromium.archs
-    val freeMb = (storage?.availBytes ?: Long.MAX_VALUE) / 1_048_576
-    val storageOk = freeMb > Recipes.chromium.approxSizeMb + 300
-    val prereqOk = conn is Connection.Ok && archOk && storageOk && (online || chromium)
-    val first = profiles.firstOrNull()
-    val firstRunning = first != null && runtime.any { it.name == first.name && it.state == "running" }
-
-    AppCard {
-        InfoRow(null, "Set up your browser", "About 5 minutes on Wi-Fi. You can leave this screen; progress continues in Termux.", logo = "chromium")
-        Spacer(Modifier.height(12.dp))
-
-        SetupStepRow(1, "Check requirements", when { prereqOk -> StepStatus.Done; conn !is Connection.Ok -> StepStatus.Current; else -> StepStatus.Blocked },
-            when {
-                conn !is Connection.Ok -> "Waiting for the Termux connection."
-                !archOk -> "Chromium isn't available for this device's processor ($arch)."
-                !online && !chromium -> "No internet connection. Chromium is downloaded, so connect to Wi-Fi or mobile data."
-                !storageOk -> "Needs about ${Recipes.chromium.approxSizeMb + 300} MB free; $freeMb MB available. Free up space and come back."
-                else -> "Termux connected · ${arch.ifEmpty { "processor" }} supported · ${freeMb / 1024} GB free"
-            })
-        SetupStepRow(2, "Install Chromium", when { chromium -> StepStatus.Done; task?.state == TaskState.Failed -> StepStatus.Blocked; prereqOk -> StepStatus.Current; else -> StepStatus.Pending },
-            when {
-                chromium -> "Installed."
-                task?.state == TaskState.Running -> "Downloading and installing. This is the long step."
-                task?.state == TaskState.Failed -> "Installation failed: ${task.detail}. Tap Install to retry; it resumes where it stopped."
-                else -> "Downloads the native Termux build of Chromium (~${Recipes.chromium.approxSizeMb} MB)."
-            }) {
-            if (prereqOk && !chromium) RecipeControls(vm, Recipes.chromium, installLabel = "Install Chromium", showRemove = false)
-        }
-        SetupStepRow(3, "Verify installation",
-            when { chromium && version.isNotBlank() -> StepStatus.Done; chromium && verifyFailed -> StepStatus.Blocked; chromium -> StepStatus.Current; else -> StepStatus.Pending },
-            when {
-                chromium && version.isNotBlank() -> "Verified: $version"
-                verifyFailed -> "Chromium is installed but didn't run. Tap Install Chromium again to repair it, or check again."
-                chromium -> "Checking that Chromium runs…"
-                else -> "Runs Chromium once to confirm it works."
-            }) {
-            if (chromium && version.isBlank()) SecondaryButton("Check again", Icons.Outlined.Verified) { vm.verify(Recipes.chromium) }
-        }
-        SetupStepRow(4, "Create your first profile", if (first != null) StepStatus.Done else if (chromium) StepStatus.Current else StepStatus.Pending,
-            if (first != null) "Profile \"${first.name}\" is ready." else "A profile keeps its own logins, history and extensions.") {
-            if (chromium && first == null) PrimaryButton("Create profile", Icons.Outlined.Add, onClick = onCreate)
-        }
-        SetupStepRow(5, "Open the browser", if (firstRunning) StepStatus.Done else if (first != null) StepStatus.Current else StepStatus.Pending,
-            if (firstRunning) "Running." else "Starts Chromium with your profile.", last = true) {
-            if (first != null && !firstRunning) PrimaryButton("Open ${first.name}", Icons.Outlined.OpenInBrowser) { vm.startProfile(first) }
-        }
-    }
-}
-
-@Composable
-private fun SetupStepRow(n: Int, title: String, status: StepStatus, body: String, last: Boolean = false, content: @Composable ColumnScope.() -> Unit = {}) {
-    val tone = when (status) { StepStatus.Done -> Tone.Good; StepStatus.Current -> Tone.Info; StepStatus.Blocked -> Tone.Bad; StepStatus.Pending -> Tone.Neutral }
-    Row(Modifier.fillMaxWidth().padding(bottom = if (last) 0.dp else 12.dp)) {
-        Box(Modifier.size(28.dp).clip(CircleShape).background(tone.color().copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
-            if (status == StepStatus.Done) Icon(Icons.Outlined.Check, "Done", tint = tone.color(), modifier = Modifier.size(16.dp))
-            else Text("$n", color = tone.color(), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleSmall,
-                color = if (status == StepStatus.Pending) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
-            Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (status == StepStatus.Current || status == StepStatus.Blocked) { Spacer(Modifier.height(8.dp)); content() }
-        }
-    }
-}
-
-/** Optional: visible windows need the Termux:X11 app plus its Termux package. */
-@Composable
-private fun WindowSupport(vm: AppViewModel) {
-    val ctx = LocalContext.current
-    val t by vm.termux.collectAsState()
-    val pkg = rememberInstalled(vm, Recipes.x11)
-    if (t.x11AppInstalled && pkg) {
+private fun WindowHelp() {
+    Disclosure("Using the browser window") {
         AppCard {
-            Expandable("Using the browser window") {
-                Text("Touch works like any phone browser: tap links and fields, swipe to scroll, use two fingers to zoom.",
-                    style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(8.dp))
-                listOf(
-                    "◀  ▶" to "Back and forward",
-                    "⟳" to "Reload the page",
-                    "URL" to "Jump to the address bar",
-                    "+Tab" to "Open a new tab",
-                    "⇥" to "Tab key (next field)",
-                    "⌨" to "Show or hide the keyboard (Android Back does the same)",
-                    "Exit" to "Return to DroidRuntime. The browser keeps running; tap Show to go back.",
-                ).forEach { (k, v) -> KeyValue(k, v) }
-            }
-        }
-        return
-    }
-    AppCard {
-        InfoRow(null, "Window mode", "Lets profiles open in a real browser window. Without it, profiles run in the background for automation.", logo = "x11")
-        Spacer(Modifier.height(8.dp))
-        if (!t.x11AppInstalled) {
-            Text("1. Install the Termux:X11 app.", style = MaterialTheme.typography.bodyMedium)
+            Text("Touch works like any phone browser: tap links and fields, swipe to scroll, use two fingers to zoom.",
+                style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(8.dp))
-            SecondaryButton("Get Termux:X11", Icons.Outlined.Download) {
-                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/termux/termux-x11/releases/tag/nightly".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        if (!pkg) {
-            Text("${if (t.x11AppInstalled) "" else "2. "}Add window support to Termux.", style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(8.dp))
-            RecipeControls(vm, Recipes.x11, installLabel = "Add window support", showRemove = false)
+            listOf(
+                "◀  ▶" to "Back and forward",
+                "⟳" to "Reload the page",
+                "URL" to "Jump to the address bar",
+                "+Tab" to "Open a new tab",
+                "⇥" to "Tab key (next field)",
+                "⌨" to "Show or hide the keyboard (Android Back does the same)",
+                "Exit" to "Return to DroidRuntime. The browser keeps running.",
+            ).forEach { (k, v) -> KeyValue(k, v) }
         }
     }
 }

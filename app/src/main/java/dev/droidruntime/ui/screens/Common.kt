@@ -1,11 +1,15 @@
 package dev.droidruntime.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -20,9 +24,10 @@ import kotlinx.coroutines.delay
 fun PollWhileResumed(intervalMs: Long, block: () -> Unit) {
     val owner = LocalLifecycleOwner.current
     val current by rememberUpdatedState(block)
+    val interval by rememberUpdatedState(intervalMs)
     LaunchedEffect(owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) { current(); delay(intervalMs) }
+            while (true) { current(); delay(interval) }
         }
     }
 }
@@ -76,4 +81,35 @@ fun RecipeControls(vm: AppViewModel, r: Recipe, installLabel: String = "Install"
     }
     if (confirmRemove) ConfirmDialog("Remove ${r.name}?", "This uninstalls ${r.name} from Termux. Your browser profiles, extensions and jobs are kept.",
         "Remove", { vm.uninstall(r) }, { confirmRemove = false })
+}
+
+/** A tappable section title that reveals its content below (no card around it). */
+@Composable
+fun Disclosure(title: String, subtitle: String? = null, initiallyOpen: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    var open by androidx.compose.runtime.saveable.rememberSaveable(title) { mutableStateOf(initiallyOpen) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+                .clickable(role = androidx.compose.ui.semantics.Role.Button) { open = !open }.padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, if (open) "Collapse" else "Expand",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        androidx.compose.animation.AnimatedVisibility(open) { Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = content) }
+    }
+}
+
+/** Small coloured dot + label: the one status indicator used on cards. */
+@Composable
+fun StatusLine(label: String, tone: Tone, emphasized: Boolean = false) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(10.dp).clip(androidx.compose.foundation.shape.CircleShape).background(tone.color()))
+        Spacer(Modifier.width(8.dp))
+        Text(label, style = if (emphasized) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge, color = tone.color())
+    }
 }

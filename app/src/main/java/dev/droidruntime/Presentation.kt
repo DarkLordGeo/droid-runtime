@@ -165,3 +165,115 @@ fun serviceAddress(id: String): String? = when (id) {
     "nginx" -> "http://127.0.0.1:8080"
     else -> null
 }
+
+// ---------------------------------------------------------------- browser card
+
+enum class BrowserPhase { NotConnected, NeedsSetup, SettingUp, SetupFailed, NeedsWindowApp, Stopped, Starting, Ready, StartFailed, Crashed }
+
+/** What the Browser card says, and its one main action (null = nothing to press right now). */
+data class BrowserHero(val phase: BrowserPhase, val title: String, val message: String, val action: String?)
+
+/**
+ * The single browser state shown to the user, derived from real runtime state: whether Termux is
+ * connected, what is installed, whether the default profile's Chromium runs and answers DevTools.
+ */
+fun browserHero(
+    connected: Boolean, online: Boolean, chromium: Boolean, windowApp: Boolean, windowPkg: Boolean, hasProfile: Boolean,
+    state: String?, responding: Boolean, starting: Boolean,
+    setupRunning: Boolean, setupStep: String?, setupError: String?, startError: String?,
+): BrowserHero = when {
+    !connected -> BrowserHero(BrowserPhase.NotConnected, "Not available", "DroidRuntime needs to finish setting up before the browser can run.", "Finish setup")
+    setupRunning -> BrowserHero(BrowserPhase.SettingUp, "Setting up your browser…",
+        setupStep ?: "This takes a few minutes on Wi-Fi. You can leave this screen.", null)
+    !chromium || !hasProfile || (windowApp && !windowPkg) -> when {
+        setupError != null -> BrowserHero(BrowserPhase.SetupFailed, "Setup didn't finish", setupError, "Try again")
+        !online && !chromium -> BrowserHero(BrowserPhase.NeedsSetup, "Not set up", "Setting up downloads the browser, so connect to Wi-Fi or mobile data first.", null)
+        !chromium -> BrowserHero(BrowserPhase.NeedsSetup, "Not set up", "Set up your browser once. It downloads about 900 MB.", "Set up browser")
+        else -> BrowserHero(BrowserPhase.NeedsSetup, "Almost ready", "Finish setting up your browser.", "Finish setup")
+    }
+    !windowApp -> BrowserHero(BrowserPhase.NeedsWindowApp, "One more app needed",
+        "To show the browser on screen, install the free Termux:X11 app.", "Get Termux:X11")
+    starting || (state == "running" && !responding) -> BrowserHero(BrowserPhase.Starting, "Starting browser…", "Initializing your browser environment.", null)
+    state == "running" -> BrowserHero(BrowserPhase.Ready, "Ready", "Your browser is running.", "Open browser")
+    startError != null -> BrowserHero(BrowserPhase.StartFailed, "Couldn't start the browser", startError, "Try again")
+    state == "crashed" -> BrowserHero(BrowserPhase.Crashed, "Stopped unexpectedly", "The browser closed on its own. Start it again.", "Restart browser")
+    else -> BrowserHero(BrowserPhase.Stopped, "Not running", "Start your browser when you need it.", "Start browser")
+}
+
+/** Install-engine step names ("[drt] step 4/6: installing chromium") in everyday words. */
+fun setupStepText(detail: String?): String? {
+    val d = detail?.substringBefore("  ·  ")?.lowercase() ?: return null
+    return when {
+        d.startsWith("updating package lists") -> "Checking for updates"
+        d.startsWith("upgrading installed") -> "Updating Termux"
+        d.startsWith("recovering") -> "Resuming an earlier setup"
+        d.startsWith("enabling repositories") -> "Preparing the download"
+        d.startsWith("installing") -> "Downloading and installing the browser"
+        d.startsWith("finishing") -> "Finishing up"
+        d.startsWith("verifying") -> "Checking that it works"
+        d.startsWith("starting") || d.startsWith("working") -> "Getting started"
+        else -> null
+    }
+}
+
+// ---------------------------------------------------------------- extensions
+
+enum class ExtAction { TurnOn, Check, Start, Open }
+
+/** One status and one main action for an extension card. */
+data class ExtSummary(val label: String, val tone: Tone, val reason: String?, val action: ExtAction, val actionLabel: String, val actionId: String? = null)
+
+/**
+ * Card summary. The extension's own status (if it reports one) wins; otherwise the last load
+ * check. A reason is shown only when something needs the user's attention.
+ */
+fun extensionSummary(
+    enabled: Boolean, status: dev.droidruntime.engine.BridgeStatus?, statusError: String?, check: dev.droidruntime.data.ExtensionCheck?,
+): ExtSummary {
+    if (!enabled) return ExtSummary("Off", Tone.Neutral, null, ExtAction.TurnOn, "Turn on")
+    if (status != null) {
+        val primary = status.actions.firstOrNull { it.primary }
+        val (label, tone, reason) = when (status.health) {
+            "ok" -> Triple("Working", Tone.Good, null)
+            "warning" -> Triple("Needs attention", Tone.Warn, status.headline)
+            "error" -> Triple("Not working", Tone.Bad, status.detail ?: status.headline)
+            else -> Triple("Paused", Tone.Neutral, null)
+        }
+        return if (primary != null) ExtSummary(label, tone, reason, ExtAction.Start, primary.label, primary.id)
+        else ExtSummary(label, tone, reason, ExtAction.Open, "Open")
+    }
+    if (statusError != null) return ExtSummary("Not working", Tone.Bad, statusError, ExtAction.Check, "Check again")
+    if (check == null) return ExtSummary("Not checked", Tone.Neutral, null, ExtAction.Check, "Check")
+    if (check.passed) return ExtSummary("Working", Tone.Good, null, ExtAction.Open, "Open")
+    return ExtSummary("Not working", Tone.Bad, check.summary.substringAfter(": ").replaceFirstChar { it.uppercase() }, ExtAction.Check, "Check again")
+}
+
+/** A manifest permission or host pattern in everyday words. */
+fun permissionText(p: String): String {
+    if (p in setOf("<all_urls>", "*://*/*", "http://*/*", "https://*/*")) return "Read and change data on all websites"
+    if (p.contains("://")) return "Access " + p.substringAfter("://").substringBefore("/").removePrefix("*.").ifEmpty { p }
+    return when (p) {
+        "storage" -> "Store its own data"
+        "unlimitedStorage" -> "Store large amounts of data"
+        "alarms" -> "Run on a schedule"
+        "tabs" -> "See your open tabs"
+        "activeTab" -> "Work on the page you're viewing when you use it"
+        "scripting" -> "Run scripts on web pages"
+        "declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback" -> "Block or change web requests"
+        "webRequest" -> "Watch web requests"
+        "webNavigation" -> "See which pages you visit"
+        "cookies" -> "Read and change cookies"
+        "history" -> "Read your browsing history"
+        "bookmarks" -> "Read and change bookmarks"
+        "downloads" -> "Manage downloads"
+        "notifications" -> "Show notifications"
+        "contextMenus" -> "Add items to right-click menus"
+        "clipboardRead" -> "Read the clipboard"
+        "clipboardWrite" -> "Copy to the clipboard"
+        "identity" -> "Sign in with your account"
+        "offscreen" -> "Run in the background"
+        "sidePanel" -> "Show a side panel"
+        "privacy" -> "Change privacy settings"
+        else -> p
+    }
+}

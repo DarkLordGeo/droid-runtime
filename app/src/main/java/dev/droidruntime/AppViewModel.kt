@@ -48,7 +48,8 @@ data class Task(
     val step: Int = 0, val steps: Int = 0, val detail: String = "",
 )
 
-data class Extension(val dir: String, val name: String, val version: String, val manifestVersion: String, val description: String)
+data class Extension(val dir: String, val name: String, val version: String, val manifestVersion: String, val description: String,
+                     val permissions: List<String> = emptyList())
 data class ProfileExtension(val id: String, val name: String, val version: String)
 data class LogView(val title: String, val text: String, val loading: Boolean = false)
 
@@ -354,21 +355,80 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         refreshBrowsers()
     }
 
-    fun startProfile(p: BrowserProfile, url: String? = null) = action("profile-${p.name}") {
+    /** Last start failure per profile, shown on the Browser card with a retry (and kept for diagnostics). */
+    val startFailures = MutableStateFlow<Map<String, Problem>>(emptyMap())
+    /** Why the one-tap browser setup stopped, in plain words; null when it hasn't failed. */
+    val browserSetupError = MutableStateFlow<String?>(null)
+
+    /** The browser the Browser card controls: the first window-mode profile, else the first one. */
+    fun defaultProfile(list: List<BrowserProfile> = profiles.value): BrowserProfile? = list.firstOrNull { it.visible } ?: list.firstOrNull()
+
+    /**
+     * One tap from nothing to a running browser: install the browser and window support, verify,
+     * create the profile, start it. Every step is the existing install/profile code; this only
+     * chains them and records where it stopped.
+     */
+    fun setUpBrowser() = action("browser-setup") {
+        browserSetupError.value = null
+        if (!isInstalled(Recipes.chromium)) {
+            install(Recipes.chromium).join()
+            if (!isInstalled(Recipes.chromium)) {
+                browserSetupError.value = tasks.value[Recipes.chromium.installJobId]?.detail?.let { setupFailureText(it) }
+                    ?: if (!online.value) "You're offline. Connect to the internet and try again." else null
+                return@action
+            }
+        }
+        if (termux.value.x11AppInstalled && !isInstalled(Recipes.x11)) {
+            install(Recipes.x11).join()
+            if (!isInstalled(Recipes.x11)) {
+                browserSetupError.value = tasks.value[Recipes.x11.installJobId]?.detail?.let { setupFailureText(it) } ?: "Window support couldn't be added."
+                return@action
+            }
+        }
+        if (profiles.value.isEmpty()) createProfile().join()
+        defaultProfile()?.let { startProfile(it, showWindow = false, dialog = false).join() }
+    }
+
+    private fun setupFailureText(detail: String) = when {
+        detail.contains("storage", true) -> "There isn't enough free storage. Free up about 1.5 GB and try again."
+        detail.contains("network", true) || detail.contains("could not be downloaded", true) -> "The download failed. Check your internet connection and try again."
+        detail.contains("disappeared", true) -> "Android stopped the setup in the background. Try again; it continues where it stopped."
+        detail.contains("not available for", true) -> "This phone's processor isn't supported by the browser."
+        else -> "Setup stopped: $detail"
+    }
+
+    /** Shows a running window-mode browser and makes sure touch input is set up. */
+    fun openBrowser(p: BrowserProfile) {
+        if (!p.visible) { toast.tryEmit("This browser runs in the background for automation, so there's no window to show."); return }
+        openX11(); applyX11Prefs()
+    }
+
+    /**
+     * [showWindow] false keeps the user in DroidRuntime (the Browser card shows Starting → Ready);
+     * [dialog] false reports failure only through [startFailures].
+     */
+    fun startProfile(p: BrowserProfile, url: String? = null, showWindow: Boolean = true, dialog: Boolean = true) = action("profile-${p.name}") {
         if (p.visible && (!termux.value.x11AppInstalled || !isInstalled(Recipes.x11))) {
-            toast.tryEmit("Window mode needs Termux:X11. Set it up on the Browsers screen, or switch this profile to background mode.")
+            val prob = Problem("Couldn't open \"${p.name}\"", "Showing the browser on screen needs the Termux:X11 app and window support.")
+            startFailures.update { it + (p.name to prob) }
+            if (dialog) toast.tryEmit(prob.message)
             return@action
         }
         val r = bridge.op("browser-start", p.name, if (p.visible) "x11" else "headless", p.port.toString(),
             p.extensions.joinToString(",").ifEmpty { "-" }, (url ?: p.startUrl).ifBlank { "-" },
             *(if (p.visible) arrayOf(x11Geometry()) else emptyArray()), timeoutMs = 60_000)
         if (!r.ok) {
-            problem.value = Problem("Couldn't open \"${p.name}\"", explainStart(r), "${r.stdout}\n${r.stderr}".trim())
+            val prob = Problem("Couldn't open \"${p.name}\"", explainStart(r), "${r.stdout}\n${r.stderr}".trim())
+            startFailures.update { it + (p.name to prob) }
+            if (dialog) problem.value = prob
         } else {
+            startFailures.update { it - p.name }
             store.updateProfiles { l -> l.map { if (it.name == p.name) it.copy(lastStartedAt = System.currentTimeMillis()) else it } }
-            if (r.stdout.contains("cdp=ok")) toast.tryEmit("\"${p.name}\" is running")
-            else toast.tryEmit("\"${p.name}\" started; still waiting for it to respond")
-            if (p.visible) { openX11(); applyX11Prefs() }
+            if (showWindow) {
+                if (r.stdout.contains("cdp=ok")) toast.tryEmit("\"${p.name}\" is running")
+                else toast.tryEmit("\"${p.name}\" started; still waiting for it to respond")
+                if (p.visible) { openX11(); applyX11Prefs() }
+            }
         }
         refreshRuntime()
     }
@@ -376,11 +436,11 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private fun explainStart(r: ExecResult): String {
         val all = r.message + "\n" + r.stdout
         return when {
-            all.contains("already in use") -> "Another program is using this profile's debugging port. Change the port under Configure → Advanced, or stop the other browser."
+            all.contains("already in use") -> "Something else on the phone is already using what the browser needs. Stop other browsers, or change the port under Advanced."
             all.contains("already running") -> "This profile is already running."
             all.contains("not installed") && all.contains("extension") -> "One of this profile's extensions was removed. Open Extensions and turn it off."
-            all.contains("Chromium is not installed") -> "Chromium isn't installed. Install it on the Browsers screen."
-            all.contains("cdp=dead") -> "Chromium closed right after starting. The technical details below show why."
+            all.contains("Chromium is not installed") -> "The browser isn't installed yet. Set it up on the Browser screen."
+            all.contains("cdp=dead") -> "The browser closed right after starting. Try again; if it keeps happening, the technical details show why."
             else -> explain(r)
         }
     }
@@ -432,7 +492,8 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (!connected) return@launch
         val r = bridge.op("ext-list")
         if (r.ok) extensions.value = r.stdout.lines().filter { it.startsWith("ext|") }.map {
-            val f = it.split('|'); Extension(f[1], f[2], f[3], f[4], f.getOrElse(5) { "" })
+            val f = it.split('|'); Extension(f[1], f[2], f[3], f[4], f.getOrElse(5) { "" },
+                f.getOrElse(6) { "" }.split(',').filter { p -> p.isNotBlank() })
         } else toast.tryEmit(r.message)
         extensions.value?.filter { it.dir !in extensionIcons.value }?.forEach { e ->
             val ir = bridge.op("ext-icon", e.dir)
@@ -495,10 +556,10 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (dir !in profile.extensions) { toast.tryEmit("Turn the extension on for \"${profile.name}\" first"); return@action }
         val running = profileRuntime.value.firstOrNull { it.name == profile.name }?.state == "running"
         if (!running) {
-            startProfile(profile).join()
+            startProfile(profile, dialog = false).join()
             refreshRuntime().join()
             if (profileRuntime.value.firstOrNull { it.name == profile.name }?.state != "running") {
-                record(dir, profile, false, "Profile couldn't be started", problem.value?.details.orEmpty()); return@action
+                record(dir, profile, false, "The browser couldn't be started", startFailures.value[profile.name]?.let { it.message + "\n\n" + it.details }.orEmpty()); return@action
             }
         }
         var restarted = false
@@ -546,13 +607,20 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val reports = MutableStateFlow<List<ReportSummary>>(emptyList())
     val openReport = MutableStateFlow<Pair<String, String>?>(null) // file name to JSON
 
+    /** True when the details screen can't show live status/settings because the browser isn't running. */
+    val detailsNeedBrowser = MutableStateFlow(false)
+
+    /**
+     * Opens an extension's details. Read-only: it talks to the extension only if its browser is
+     * already running, and never starts or restarts Chromium (see [loadBridge] mayRestart).
+     */
     fun openExtensionSettings(dir: String, profile: String? = null) {
-        val p = profile ?: profiles.value.firstOrNull { dir in it.extensions }?.name
-        bridgeDesc.value = null; reports.value = emptyList()
-        bridgeError.value = if (p == null) "Turn this extension on for a browser profile first (switch \"Use in …\")." else null
+        val p = profile ?: profiles.value.firstOrNull { dir in it.extensions }?.name ?: defaultProfile()?.name
+        bridgeDesc.value = null; reports.value = emptyList(); bridgeError.value = null; detailsNeedBrowser.value = false
         bridgeTarget.value = p?.let { dir to it }
-        if (p != null) loadBridge()
-        else viewModelScope.launch { listReports(dir) }
+        loadExtensionId(dir)
+        val enabled = p != null && profiles.value.any { it.name == p && dir in it.extensions }
+        if (enabled) loadBridge() else viewModelScope.launch { listReports(dir) }
     }
 
     /** Starts the profile when needed; returns false (with an explanation set) if it can't run. */
@@ -590,13 +658,28 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         throw BridgeError(explain(r))
     }
 
-    fun loadBridge() = action("bridge") {
+    /**
+     * Loads the extension's settings and status. [mayRestart] false (default) is read-only and never
+     * starts or restarts the browser; true is only used for the explicit "Reload extension" button.
+     */
+    fun loadBridge(mayRestart: Boolean = false) = action("bridge") {
         val (dir, profile) = bridgeTarget.value ?: return@action
-        bridgeError.value = null
+        bridgeError.value = null; detailsNeedBrowser.value = false
+        if (!mayRestart) {
+            refreshRuntime().join()
+            if (profileRuntime.value.none { it.name == profile && it.state == "running" }) { detailsNeedBrowser.value = true; listReports(dir); return@action }
+        }
         try {
-            bridgeDesc.value = Bridge.parseDescription(callExtension(dir, profile, org.json.JSONObject().put("type", "drt.describe")))
-            if (bridgeDesc.value?.status == true) loadStatus(dir, profile).join()
-        } catch (e: BridgeError) { bridgeError.value = e.message }
+            bridgeDesc.value = Bridge.parseDescription(callExtension(dir, profile, org.json.JSONObject().put("type", "drt.describe"), mayRestart))
+            if (bridgeDesc.value?.status == true) loadStatus(dir, profile, mayRestart).join()
+        } catch (e: BridgeError) {
+            val m = e.message.orEmpty()
+            when {
+                // No settings bridge (or not loaded yet without a restart): not an error, just nothing to configure.
+                !mayRestart && UNSUPPORTED.any { m.contains(it) } -> bridgeDesc.value = null
+                else -> bridgeError.value = m
+            }
+        }
         listReports(dir)
     }
 
@@ -629,7 +712,7 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val extensionStatus = MutableStateFlow<Map<String, BridgeStatus>>(emptyMap())
     val extensionStatusError = MutableStateFlow<Map<String, String>>(emptyMap())
 
-    fun loadStatus(dir: String, profile: String, mayRestart: Boolean = true) = action("status-$dir") {
+    fun loadStatus(dir: String, profile: String, mayRestart: Boolean = false) = action("status-$dir") {
         try {
             val st = Bridge.parseStatus(callExtension(dir, profile, org.json.JSONObject().put("type", "drt.status"), mayRestart))
             extensionStatus.update { it + (dir to st) }
@@ -644,8 +727,10 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
         }
     }
 
-    fun runExtensionAction(id: String) = action("bridge-action") {
-        val (dir, profile) = bridgeTarget.value ?: return@action
+    fun runExtensionAction(id: String) { bridgeTarget.value?.let { (dir, profile) -> runExtensionActionFor(dir, profile, id) } }
+
+    /** Runs one of the extension's own actions (e.g. Start daily run) from the list or details screen. */
+    fun runExtensionActionFor(dir: String, profile: String, id: String) = action("ext-action-$dir") {
         val label = extensionStatus.value[dir]?.actions?.firstOrNull { it.id == id }?.label ?: "This action"
         if ((id == "start" || id == "discover") && !requireOnline("\"$label\"")) return@action
         try {
@@ -701,6 +786,14 @@ class AppViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun exportReport(uri: Uri, json: String) = viewModelScope.launch {
         val ok = runCatching { ctx.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) } != null }.getOrDefault(false)
         toast.tryEmit(if (ok) "Report exported" else "Couldn't write the file")
+    }
+
+    /** Chromium's id for an installed extension, for the details screen. */
+    val extensionIds = MutableStateFlow<Map<String, String>>(emptyMap())
+    fun loadExtensionId(dir: String) = viewModelScope.launch {
+        if (dir in extensionIds.value) return@launch
+        val r = bridge.op("ext-id", dir)
+        if (r.ok) extensionIds.update { it + (dir to r.stdout.trim()) }
     }
 
     fun toggleExtension(profile: BrowserProfile, dir: String, enabled: Boolean) = viewModelScope.launch {
